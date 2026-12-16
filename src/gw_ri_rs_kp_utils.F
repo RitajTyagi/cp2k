@@ -173,10 +173,10 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'compute_W0'
 
       COMPLEX(KIND=dp), ALLOCATABLE                      :: chi_k_w(:, :), MWM_k_w(:, :)
-      INTEGER :: handle, i_batch, i_group_size, ikp, ikp_local, j_w, my_qgroup, n_qgroups, n_RI, &
-         next_progress, nkp, nkp_local, q_group, q_owner, q_root
+      INTEGER :: gc_stat, handle, i_batch, i_group_size, ikp, ikp_local, j_w, my_qgroup, n_qgroups, &
+         n_RI, next_progress, nkp, nkp_local, q_group, q_owner, q_root
       INTEGER, ALLOCATABLE                               :: group_load(:), q_batch(:, :), q_roots(:)
-      LOGICAL                                            :: need_W
+      LOGICAL                                            :: gc_no_leak_removal, need_W
       REAL(KIND=dp)                                      :: available_GB, required_bytes, &
                                                             rpa_integrand, t_start
       TYPE(cp_blacs_env_type), POINTER                   :: w_blacs
@@ -185,6 +185,14 @@ CONTAINS
       TYPE(mp_para_env_type), POINTER                    :: w_group_env
 
       CALL timeset(routineN, handle)
+
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_KP_NOLEAK switches the charge-leak removal off
+      CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_KP_NOLEAK", STATUS=gc_stat)
+      gc_no_leak_removal = (gc_stat == 0)
+      IF (gc_no_leak_removal .AND. bs_env%unit_nr > 0) THEN
+         WRITE (bs_env%unit_nr, '(T2,A)') &
+            'GC_TEST_KP_NOLEAK: charge-leak removal of chi(q) switched off (k-point code)'
+      END IF
 
       CALL compute_K_q_and_charge_neutralisation_of_chi(bs_env, qs_env, gwkp_env)
       ! Σˣ and Σᶜ use the band-path orbitals, which include the SCF mesh. The RPA derivatives use
@@ -295,9 +303,12 @@ CONTAINS
                   ! χ' = χ - e X^H - X e^H + L0 e e^H. m and d are taken at q = 0, so the physical
                   ! O(q) dipole charge is kept; the error is O(q). e and X carry the Bloch phases
                   ! exp(i q.τ_A) of the atoms (compute_K_q_from_metric_and_coulomb).
-                  CALL neutralise_fitted_ll_charge(gwkp_env%leak_l0(j_w), &
-                                                   gwkp_env%leak_e(:, ikp_local), &
-                                                   gwkp_env%leak_x(:, j_w, ikp_local), MWM_k_w)
+                  ! TEMPORARY DIAGNOSTIC: GC_TEST_KP_NOLEAK switches the charge-leak removal off
+                  IF (.NOT. gc_no_leak_removal) THEN
+                     CALL neutralise_fitted_ll_charge(gwkp_env%leak_l0(j_w), &
+                                                      gwkp_env%leak_e(:, ikp_local), &
+                                                      gwkp_env%leak_x(:, j_w, ikp_local), MWM_k_w)
+                  END IF
                END IF
                CALL grouped_w_copy_matrix(bs_env%para_env, n_RI, q_owner, q_roots(q_group + 1), MWM_k_w, chi_k_w)
             END DO
