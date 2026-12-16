@@ -84,6 +84,20 @@ MODULE gw_gamma_q0_corr_types
       REAL(KIND=dp), ALLOCATABLE                       :: pi_hat(:, :)
       REAL(KIND=dp), ALLOCATABLE                       :: C_eff(:)
       REAL(KIND=dp), ALLOCATABLE                       :: K_wire(:, :, :)
+      ! TEMPORARY DIAGNOSTIC (GC_TEST_FF): slab head of the zone cell as a node sum,
+      ! ΔW_PQ = (1/A) Σ_n κ_n Re[γ_P(q_n) γ_Q(q_n)* Ψ_AB(q_n)]: nodes ff_q(3, n_node), Cartesian
+      ! (1/bohr), and weights κ_n(iω_k) = ff_kappa(n_node, n_w) (q0_corr_tabulate)
+      REAL(KIND=dp), ALLOCATABLE                       :: ff_q(:, :), ff_kappa(:, :)
+      ! TEMPORARY DIAGNOSTIC (GC_TEST_AO): slab head applied to Σ^c in the AO basis with exact pair
+      ! charges. fm_O_ao(k), k = 1, 2, 3: O^1 = S, O^2 = ⟨λ| |z − z_s| |µ⟩, O^3 = ⟨λ| (z − z_s)² |µ⟩
+      ! (layout of fm_s_Gamma); K_aa_ao(n_ea, n_ea, n_out) the replicated atom-pair kernel K_i of
+      ! q0_corr_add_folded_to_W (all prefactors included, ΔW = E_a K_i E_aᵀ), index (A,k) = 3(A−1) + k
+      LOGICAL                                          :: ao_head = .FALSE.
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_AO=INNER attaches K_i to the AO indices contracted with G
+      ! (old variant); any other value attaches it to the outer indices of O^k G O^l
+      LOGICAL                                          :: ao_head_inner = .FALSE.
+      TYPE(cp_fm_type), ALLOCATABLE, DIMENSION(:)      :: fm_O_ao
+      REAL(KIND=dp), ALLOCATABLE                       :: K_aa_ao(:, :, :)
       ! AO matrices of [H, r^α] = −∂^α + [V_nl, r^α], α = x, y, z, built before GW releases the
       ! SCF environment (needs the neighbor list sap_ppnl)
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER        :: mat_commutator => NULL()
@@ -133,6 +147,12 @@ CONTAINS
       IF (ALLOCATED(q0_corr%pi_hat)) DEALLOCATE (q0_corr%pi_hat)
       IF (ALLOCATED(q0_corr%C_eff)) DEALLOCATE (q0_corr%C_eff)
       IF (ALLOCATED(q0_corr%K_wire)) DEALLOCATE (q0_corr%K_wire)
+      IF (ALLOCATED(q0_corr%ff_q)) DEALLOCATE (q0_corr%ff_q)
+      IF (ALLOCATED(q0_corr%ff_kappa)) DEALLOCATE (q0_corr%ff_kappa)
+      IF (ALLOCATED(q0_corr%fm_O_ao)) CALL cp_fm_release(q0_corr%fm_O_ao)
+      IF (ALLOCATED(q0_corr%K_aa_ao)) DEALLOCATE (q0_corr%K_aa_ao)
+      q0_corr%ao_head = .FALSE.
+      q0_corr%ao_head_inner = .FALSE.
       IF (ALLOCATED(q0_corr%freq)) DEALLOCATE (q0_corr%freq)
       IF (ALLOCATED(q0_corr%t2w)) DEALLOCATE (q0_corr%t2w)
       IF (ALLOCATED(q0_corr%w2t)) DEALLOCATE (q0_corr%w2t)

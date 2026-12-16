@@ -71,14 +71,24 @@ MODULE gw_ri_rs_Gamma_q0_corr_kernels
    ! minimum images du = ±1/2; the kernel lookups average both (q0_corr_image_stencil).
    REAL(KIND=dp), PARAMETER, PRIVATE :: eps_image_tie = 1.0E-8_dp
 
+   ! TEMPORARY DIAGNOSTIC (GC_TEST_FF): form-factor modes of the slab head of the zone cell,
+   ! off (variable unset), ATOM (c − q m + q² s/2), ZEXACT (exact z factor), EXACT and ATOM2 (the
+   ! second-order bilinear form of the tables, c c − q (m c + c m) + q² (m m + (s c + c s)/2))
+   INTEGER, PARAMETER, PUBLIC :: q0_corr_ff_off = 0, q0_corr_ff_atom = 1, q0_corr_ff_zexact = 2, &
+                                 q0_corr_ff_exact = 3, q0_corr_ff_atom2 = 4
+
    PUBLIC :: q0_corr_tabulate, &
              q0_corr_classify_atoms, &
              q0_corr_cell_geometry, &
              q0_corr_madelung_3d, &
              q0_corr_image_stencil, &
+             q0_corr_min_images, &
              q0_corr_z_moments, &
+             q0_corr_form_factors_nodes, &
+             q0_corr_ff_mode, &
              q0_corr_slab_axes, &
-             q0_corr_active_dirs
+             q0_corr_active_dirs, &
+             slab_atom_heights
 
 CONTAINS
 
@@ -453,6 +463,9 @@ CONTAINS
 
       ! remainder ∫_all − ∫_cell − (1/A) Σ_{g≠0} as separate tables, per class of atoms
       CALL q0_corr_tabulate_remainder_2d(bs_env, qs_env, n_tab_rem)
+
+      ! TEMPORARY DIAGNOSTIC: node set of the GC_TEST_FF head (needs S_head and the head ratio)
+      IF (q0_corr_ff_mode() /= q0_corr_ff_off) CALL q0_corr_ff_node_set(bs_env)
 
       ! the tables are consumed by q0_corr_add_folded_to_W; the head tensor is not needed any more
       DEALLOCATE (qc%S_head)
@@ -1411,6 +1424,355 @@ CONTAINS
       END FUNCTION z_abs_moment
 
    END SUBROUTINE q0_corr_z_moments
+
+! **************************************************************************************************
+!> \brief Form factors of the auxiliary functions of a slab about their own atom R_A, at in-plane
+!>        wave vectors q (x, y the in-plane axes i_par, z along the normal i_normal,
+!>        d = Z_A − z_s the height of the atom above the sheet plane of slab_atom_heights),
+!>
+!>          γ_P(q) = ∫dr φ_P(r + R_A) e^{i q·r_∥} e^{−|q| |z + d|} .
+!>
+!>        A Cartesian primitive x^{n_x} y^{n_y} z^{n_z} e^{−α r²} gives X_{n_x}(q_x) X_{n_y}(q_y)
+!>        G_{n_z}(d, |q|) (ff_x_factors, ff_z_factors), contracted with sphi to the RI functions in
+!>        the ordering of q0_corr_z_moments. Modes:
+!>          q0_corr_ff_exact:  as above;
+!>          q0_corr_ff_zexact: in-plane factors at q = 0, X_n(0) = μ_n;
+!>          q0_corr_ff_atom:   γ_P(q) = c_P − |q| m_P + |q|² s_P/2 (q0_corr_z_moments, real).
+!> \param qs_env QS environment, for the particles, the cell and the RI_AUX basis
+!> \param mode q0_corr_ff_atom, q0_corr_ff_zexact or q0_corr_ff_exact
+!> \param q_nodes wave vectors q_n, 3 x n_node, Cartesian (1/bohr)
+!> \param gamma_ff γ_P(q_n), n_RI x n_node, on every rank
+! **************************************************************************************************
+   SUBROUTINE q0_corr_form_factors_nodes(qs_env, mode, q_nodes, gamma_ff)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      INTEGER, INTENT(IN)                                :: mode
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: q_nodes
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(OUT)     :: gamma_ff
+
+      INTEGER                                            :: i_n, i_normal, iatom, ico, idx, ipgf, &
+                                                            iset, isgf, lmax, n_atom, n_node, ncart, &
+                                                            np, nx, ny, nz, offset
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: first_of_atom
+      INTEGER, DIMENSION(2)                              :: i_par
+      REAL(KIND=dp)                                      :: alpha, d, q_abs, z_sheet
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: c, c_prim, m_z, mom, s_z, z_atom
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: f_x, f_y, f_z, prim
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(gto_basis_set_type), POINTER                  :: basis
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particles
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kinds
+
+      CALL get_qs_env(qs_env, particle_set=particles, qs_kind_set=qs_kinds, cell=cell)
+      n_atom = SIZE(particles)
+      n_node = SIZE(q_nodes, 2)
+      CPASSERT(SIZE(gamma_ff, 2) == n_node)
+      CALL q0_corr_slab_axes(cell%perd, i_par, i_normal)
+      ALLOCATE (z_atom(n_atom), first_of_atom(n_atom + 1), c(SIZE(gamma_ff, 1)))
+      CALL slab_atom_heights(particles, cell, z_atom, z_sheet)
+      ! first RI function of every atom minus one (ordering of q0_corr_z_moments)
+      first_of_atom(1) = 0
+      DO iatom = 1, n_atom
+         CALL get_qs_kind(qs_kinds(particles(iatom)%atomic_kind%kind_number), &
+                          basis_set=basis, basis_type='RI_AUX')
+         first_of_atom(iatom + 1) = first_of_atom(iatom) + basis%nsgf
+      END DO
+      CPASSERT(first_of_atom(n_atom + 1) == SIZE(gamma_ff, 1))
+
+      gamma_ff(:, :) = (0.0_dp, 0.0_dp)
+      ! atoms are independent and fill their own rows: one atom per thread
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(dynamic) &
+!$OMP          PRIVATE(iatom, d, basis, iset, lmax, ncart, np, mom, c_prim, prim, f_x, f_y, f_z, &
+!$OMP                  ipgf, alpha, i_n, q_abs, ico, idx, nx, ny, nz, offset, isgf) &
+!$OMP          SHARED(n_atom, particles, qs_kinds, z_atom, z_sheet, mode, n_node, q_nodes, i_par, &
+!$OMP                 i_normal, first_of_atom, gamma_ff, c, ncoset, indco)
+      DO iatom = 1, n_atom
+         d = z_atom(iatom) - z_sheet
+         CALL get_qs_kind(qs_kinds(particles(iatom)%atomic_kind%kind_number), &
+                          basis_set=basis, basis_type='RI_AUX')
+         DO iset = 1, basis%nset
+            lmax = basis%lmax(iset)
+            ncart = ncoset(lmax)
+            np = ncart*basis%npgf(iset)
+            ALLOCATE (mom(0:lmax), c_prim(np), prim(np, n_node), f_x(0:lmax, n_node), &
+                      f_y(0:lmax, n_node), f_z(0:lmax, n_node))
+            c_prim(:) = 0.0_dp
+            prim(:, :) = (0.0_dp, 0.0_dp)
+            DO ipgf = 1, basis%npgf(iset)
+               alpha = basis%zet(ipgf, iset)
+               ! μ_k = ∫du u^k e^{−αu²}
+               CALL gauss_moments(alpha, mom)
+               ! factors X_n(q_x), X_n(q_y), G_n(d, |q|) per node (not needed for ATOM)
+               IF (mode /= q0_corr_ff_atom) THEN
+                  DO i_n = 1, n_node
+                     q_abs = SQRT(q_nodes(i_par(1), i_n)**2 + q_nodes(i_par(2), i_n)**2)
+                     IF (mode == q0_corr_ff_exact) THEN
+                        f_x(:, i_n) = ff_x_factors(alpha, q_nodes(i_par(1), i_n), lmax)
+                        f_y(:, i_n) = ff_x_factors(alpha, q_nodes(i_par(2), i_n), lmax)
+                     ELSE
+                        f_x(:, i_n) = CMPLX(mom(:), 0.0_dp, KIND=dp)
+                        f_y(:, i_n) = CMPLX(mom(:), 0.0_dp, KIND=dp)
+                     END IF
+                     f_z(:, i_n) = CMPLX(ff_z_factors(alpha, d, q_abs, lmax), 0.0_dp, KIND=dp)
+                  END DO
+               END IF
+               DO ico = ncoset(basis%lmin(iset) - 1) + 1, ncart
+                  idx = (ipgf - 1)*ncart + ico
+                  nx = indco(i_par(1), ico)
+                  ny = indco(i_par(2), ico)
+                  nz = indco(i_normal, ico)
+                  ! charge μ_{n_x} μ_{n_y} μ_{n_z}
+                  c_prim(idx) = mom(nx)*mom(ny)*mom(nz)
+                  IF (mode /= q0_corr_ff_atom) prim(idx, :) = f_x(nx, :)*f_y(ny, :)*f_z(nz, :)
+               END DO
+            END DO
+            ! contract to the spherical functions of the set
+            offset = basis%first_sgf(1, iset)
+            DO isgf = offset, offset + basis%nsgf_set(iset) - 1
+               c(first_of_atom(iatom) + isgf) = SUM(basis%sphi(1:np, isgf)*c_prim)
+               IF (mode == q0_corr_ff_atom) CYCLE
+               DO i_n = 1, n_node
+                  gamma_ff(first_of_atom(iatom) + isgf, i_n) = SUM(basis%sphi(1:np, isgf)*prim(:, i_n))
+               END DO
+            END DO
+            DEALLOCATE (mom, c_prim, prim, f_x, f_y, f_z)
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+      IF (mode == q0_corr_ff_atom) THEN
+         ! γ_P(q) = c_P − |q| m_P + |q|² s_P/2
+         ALLOCATE (m_z(SIZE(c)), s_z(SIZE(c)))
+         CALL q0_corr_z_moments(qs_env, m_z, s_z)
+         DO i_n = 1, n_node
+            q_abs = SQRT(q_nodes(i_par(1), i_n)**2 + q_nodes(i_par(2), i_n)**2)
+            gamma_ff(:, i_n) = CMPLX(c(:) - q_abs*m_z(:) + 0.5_dp*q_abs**2*s_z(:), 0.0_dp, KIND=dp)
+         END DO
+         DEALLOCATE (m_z, s_z)
+      END IF
+      DEALLOCATE (z_atom, first_of_atom, c)
+
+   END SUBROUTINE q0_corr_form_factors_nodes
+
+! **************************************************************************************************
+!> \brief In-plane factors of a Gaussian primitive, X_n(q) = ∫dx x^n e^{−αx²} e^{iqx}, n = 0 .. n_max,
+!>
+!>          X_0 = √(π/α) e^{−q²/(4α)},   X_{n+1} = (n X_{n−1} + i q X_n)/(2α)
+!>
+!>        (integration by parts of d/dx[x^n e^{−αx²+iqx}]), equal to
+!>        √(π/α) e^{−q²/(4α)} (i/(2√α))^n H_n(q/(2√α)); X_n(0) = μ_n.
+!> \param alpha Gaussian exponent
+!> \param q wave number (1/bohr)
+!> \param n_max highest power
+!> \return X_n(q), n = 0 .. n_max
+! **************************************************************************************************
+   PURE FUNCTION ff_x_factors(alpha, q, n_max) RESULT(x_n)
+      REAL(KIND=dp), INTENT(IN)                          :: alpha, q
+      INTEGER, INTENT(IN)                                :: n_max
+      COMPLEX(KIND=dp), DIMENSION(0:n_max)               :: x_n
+
+      INTEGER                                            :: k
+
+      x_n(0) = CMPLX(SQRT(pi/alpha)*EXP(-q*q/(4.0_dp*alpha)), 0.0_dp, KIND=dp)
+      DO k = 0, n_max - 1
+         x_n(k + 1) = CMPLX(0.0_dp, q, KIND=dp)*x_n(k)
+         IF (k > 0) x_n(k + 1) = x_n(k + 1) + REAL(k, dp)*x_n(k - 1)
+         x_n(k + 1) = x_n(k + 1)/(2.0_dp*alpha)
+      END DO
+   END FUNCTION ff_x_factors
+
+! **************************************************************************************************
+!> \brief Out-of-plane factors of a Gaussian primitive at height d above the sheet plane,
+!>        G_n(d, q) = ∫du u^n e^{−αu²} e^{−q|u+d|}, n = 0 .. n_max (q ≥ 0), split at u = −d:
+!>
+!>          G_n = p_n + n_n,
+!>          p_n = e^{−qd} ∫_{−d}^∞ du u^n e^{−αu²−qu},   n_n = e^{qd} ∫_{−∞}^{−d} du u^n e^{−αu²+qu},
+!>          p_0 = ½√(π/α) e^{−qd+q²/(4α)} erfc(x_p),   x_p = q/(2√α) − √α d,
+!>          n_0 = ½√(π/α) e^{+qd+q²/(4α)} erfc(x_n),   x_n = q/(2√α) + √α d,
+!>          p_{k+1} = [ (−d)^k e^{−αd²} + k p_{k−1} − q p_k]/(2α),
+!>          n_{k+1} = [−(−d)^k e^{−αd²} + k n_{k−1} + q n_k]/(2α)
+!>
+!>        (integration by parts); for x ≥ 0, e^{∓qd+q²/(4α)} erfc(x) = e^{−αd²} erfcx(x).
+!> \param alpha Gaussian exponent
+!> \param d height of the centre above the sheet plane (bohr)
+!> \param q |q| (1/bohr)
+!> \param n_max highest power
+!> \return G_n(d, q), n = 0 .. n_max
+! **************************************************************************************************
+   PURE FUNCTION ff_z_factors(alpha, d, q, n_max) RESULT(g_n)
+      REAL(KIND=dp), INTENT(IN)                          :: alpha, d, q
+      INTEGER, INTENT(IN)                                :: n_max
+      REAL(KIND=dp), DIMENSION(0:n_max)                  :: g_n
+
+      INTEGER                                            :: k
+      REAL(KIND=dp)                                      :: a_pow, e_a, pref, sqrt_a, x_m, x_p
+      REAL(KIND=dp), DIMENSION(0:n_max)                  :: n_k, p_k
+
+      sqrt_a = SQRT(alpha)
+      pref = 0.5_dp*SQRT(pi/alpha)
+      e_a = EXP(-alpha*d*d)
+      x_p = 0.5_dp*q/sqrt_a - sqrt_a*d
+      x_m = 0.5_dp*q/sqrt_a + sqrt_a*d
+      IF (x_p >= 0.0_dp) THEN
+         p_k(0) = pref*e_a*ERFC_SCALED(x_p)
+      ELSE
+         p_k(0) = pref*EXP(-q*d + 0.25_dp*q*q/alpha)*ERFC(x_p)
+      END IF
+      IF (x_m >= 0.0_dp) THEN
+         n_k(0) = pref*e_a*ERFC_SCALED(x_m)
+      ELSE
+         n_k(0) = pref*EXP(q*d + 0.25_dp*q*q/alpha)*ERFC(x_m)
+      END IF
+      ! a_pow = (−d)^k
+      a_pow = 1.0_dp
+      DO k = 0, n_max - 1
+         p_k(k + 1) = a_pow*e_a - q*p_k(k)
+         n_k(k + 1) = -a_pow*e_a + q*n_k(k)
+         a_pow = -a_pow*d
+         IF (k > 0) THEN
+            p_k(k + 1) = p_k(k + 1) + REAL(k, dp)*p_k(k - 1)
+            n_k(k + 1) = n_k(k + 1) + REAL(k, dp)*n_k(k - 1)
+         END IF
+         p_k(k + 1) = p_k(k + 1)/(2.0_dp*alpha)
+         n_k(k + 1) = n_k(k + 1)/(2.0_dp*alpha)
+      END DO
+      g_n(:) = p_k(:) + n_k(:)
+   END FUNCTION ff_z_factors
+
+! **************************************************************************************************
+!> \brief Minimum images of a fractional displacement du along one lattice vector: u = du − ANINT(du),
+!>        one image of weight 1, or at a tie | |u| − 1/2 | ≤ eps_image_tie the two images u = ∓1/2
+!>        of weight 1/2 each (the tie rule of q0_corr_image_stencil).
+!> \param du fractional displacement, any image
+!> \param u_img images (first n_img used)
+!> \param w_img weights (first n_img used)
+!> \param n_img number of images, 1 or 2
+! **************************************************************************************************
+   PURE SUBROUTINE q0_corr_min_images(du, u_img, w_img, n_img)
+      REAL(KIND=dp), INTENT(IN)                          :: du
+      REAL(KIND=dp), DIMENSION(2), INTENT(OUT)           :: u_img, w_img
+      INTEGER, INTENT(OUT)                               :: n_img
+
+      REAL(KIND=dp)                                      :: u
+
+      u = du - ANINT(du)
+      IF (ABS(ABS(u) - 0.5_dp) <= eps_image_tie) THEN
+         n_img = 2
+         u_img(:) = [-0.5_dp, 0.5_dp]
+         w_img(:) = 0.5_dp
+      ELSE
+         n_img = 1
+         u_img(:) = [u, 0.0_dp]
+         w_img(:) = [1.0_dp, 0.0_dp]
+      END IF
+   END SUBROUTINE q0_corr_min_images
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC: form-factor mode of the slab head from the environment variable
+!>        GC_TEST_FF = ATOM | ZEXACT | EXACT | ATOM2 (unset or empty: q0_corr_ff_off).
+!> \return q0_corr_ff_off, q0_corr_ff_atom, q0_corr_ff_zexact, q0_corr_ff_exact or q0_corr_ff_atom2
+! **************************************************************************************************
+   FUNCTION q0_corr_ff_mode() RESULT(mode)
+      INTEGER                                            :: mode
+
+      CHARACTER(LEN=32)                                  :: val
+      INTEGER                                            :: stat
+
+      mode = q0_corr_ff_off
+      val = ''
+      CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_FF", VALUE=val, STATUS=stat)
+      IF (stat /= 0 .OR. LEN_TRIM(val) == 0) RETURN
+      SELECT CASE (TRIM(val))
+      CASE ('ATOM')
+         mode = q0_corr_ff_atom
+      CASE ('ZEXACT')
+         mode = q0_corr_ff_zexact
+      CASE ('EXACT')
+         mode = q0_corr_ff_exact
+      CASE ('ATOM2')
+         mode = q0_corr_ff_atom2
+      CASE DEFAULT
+         CPABORT('GC_TEST_FF must be ATOM, ZEXACT, EXACT or ATOM2')
+      END SELECT
+   END FUNCTION q0_corr_ff_mode
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC: node set of the slab head of the zone cell for GC_TEST_FF, with the
+!>        node rule of q0_corr_tabulate (q0_corr_ws_cell with n_face = GC_TEST_FF_NFACE (8),
+!>        n_radial = GC_TEST_FF_NRAD (12) Gauss-Legendre nodes on [0, q_max(q̂)]):
+!>
+!>          q_n = q q̂,   κ_n(iω) = −w(q̂) A/(2π)² · (q_max/2) w_GL q/(1 + 2πq a) · 4π² a,
+!>          a = q̂ᵀ S(iω) q̂ ρ(q, iω),
+!>
+!>        so that K_h(R, iω) = Σ_n κ_n(iω) cos(q_n·R) of the tables. Stored in qc%ff_q, qc%ff_kappa.
+!> \param bs_env band-structure environment; needs qc%S_head and qc%q_par
+! **************************************************************************************************
+   SUBROUTINE q0_corr_ff_node_set(bs_env)
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+
+      INTEGER                                            :: i_dir, i_n, i_node, i_w, n_dir, n_face, &
+                                                            n_radial
+      REAL(KIND=dp)                                      :: a_q, a_scalar, area_bz, denom, jac, q, &
+                                                            q_max, radial_w
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dir_radius, dir_weight, nodes, rule
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dir_hat
+      TYPE(q0_corr_type), POINTER                        :: qc
+
+      qc => bs_env%q0_corr
+      n_face = ff_env_int("GC_TEST_FF_NFACE", 8)
+      n_radial = ff_env_int("GC_TEST_FF_NRAD", 12)
+      area_bz = twopi**2/qc%measure
+      CALL q0_corr_ws_cell(bs_env, .TRUE., n_face, dir_hat, dir_weight, dir_radius)
+      n_dir = SIZE(dir_weight)
+      ALLOCATE (nodes(n_radial), rule(n_radial))
+      CALL gauss_legendre(n_radial, nodes, rule)
+
+      IF (ALLOCATED(qc%ff_q)) DEALLOCATE (qc%ff_q)
+      IF (ALLOCATED(qc%ff_kappa)) DEALLOCATE (qc%ff_kappa)
+      ALLOCATE (qc%ff_q(3, n_dir*n_radial), qc%ff_kappa(n_dir*n_radial, qc%n_w))
+      DO i_dir = 1, n_dir
+         q_max = dir_radius(i_dir)
+         jac = dir_weight(i_dir)/area_bz
+         DO i_node = 1, n_radial
+            i_n = i_node + n_radial*(i_dir - 1)
+            qc%ff_q(:, i_n) = 0.5_dp*q_max*(nodes(i_node) + 1.0_dp)*dir_hat(:, i_dir)
+         END DO
+         DO i_w = 1, qc%n_w
+            a_scalar = DOT_PRODUCT(dir_hat(:, i_dir), MATMUL(qc%S_head(:, :, i_w), dir_hat(:, i_dir)))
+            DO i_node = 1, n_radial
+               i_n = i_node + n_radial*(i_dir - 1)
+               q = 0.5_dp*q_max*(nodes(i_node) + 1.0_dp)
+               a_q = a_scalar*q0_corr_head_ratio(qc, q, i_w)
+               denom = 1.0_dp + twopi*q*a_q
+               radial_w = 0.5_dp*q_max*rule(i_node)*q/denom
+               qc%ff_kappa(i_n, i_w) = -(jac*radial_w*4.0_dp*pi**2*a_q)
+            END DO
+         END DO
+      END DO
+      DEALLOCATE (dir_hat, dir_weight, dir_radius, nodes, rule)
+
+   END SUBROUTINE q0_corr_ff_node_set
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC: positive integer from an environment variable, or a default.
+!> \param name variable name
+!> \param default value if unset, empty or not a positive integer
+!> \return value
+! **************************************************************************************************
+   FUNCTION ff_env_int(name, default) RESULT(val)
+      CHARACTER(LEN=*), INTENT(IN)                       :: name
+      INTEGER, INTENT(IN)                                :: default
+      INTEGER                                            :: val
+
+      CHARACTER(LEN=32)                                  :: str
+      INTEGER                                            :: ios, stat
+
+      val = default
+      str = ''
+      CALL GET_ENVIRONMENT_VARIABLE(name, VALUE=str, STATUS=stat)
+      IF (stat /= 0 .OR. LEN_TRIM(str) == 0) RETURN
+      READ (str, *, IOSTAT=ios) val
+      IF (ios /= 0 .OR. val < 1) val = default
+   END FUNCTION ff_env_int
 
 ! **************************************************************************************************
 !> \brief Directions q̂, angular weights and radii L(q̂) of the Wigner-Seitz cell of the supercell

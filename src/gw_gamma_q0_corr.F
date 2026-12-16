@@ -31,7 +31,9 @@ MODULE gw_gamma_q0_corr
                                               dbcsr_allocate_matrix_set,&
                                               dbcsr_deallocate_matrix_set
    USE cp_fm_basic_linalg,              ONLY: cp_fm_column_scale,&
-                                              cp_fm_scale_and_add
+                                              cp_fm_scale_and_add,&
+                                              cp_fm_trace,&
+                                              cp_fm_transpose
    USE cp_fm_diag,                      ONLY: cp_fm_syevd
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
@@ -49,13 +51,24 @@ MODULE gw_gamma_q0_corr
                                               q0_corr_type,&
                                               q0_corr_wire
    USE gw_ri_rs_Gamma_q0_corr_kernels,  ONLY: q0_corr_cell_geometry,&
+                                              q0_corr_ff_atom,&
+                                              q0_corr_ff_atom2,&
+                                              q0_corr_ff_exact,&
+                                              q0_corr_ff_mode,&
+                                              q0_corr_ff_off,&
+                                              q0_corr_ff_zexact,&
+                                              q0_corr_form_factors_nodes,&
                                               q0_corr_image_stencil,&
                                               q0_corr_madelung_3d,&
+                                              q0_corr_min_images,&
                                               q0_corr_n_tab_rem,&
                                               q0_corr_n_tab_slab,&
                                               q0_corr_slab_axes,&
-                                              q0_corr_z_moments
-   USE input_constants,                 ONLY: ri_rs_Gamma_static_cohsex,&
+                                              q0_corr_z_moments,&
+                                              slab_atom_heights
+   USE input_constants,                 ONLY: G0W0,&
+                                              ri_rs_Gamma,&
+                                              ri_rs_Gamma_static_cohsex,&
                                               tensor_Gamma_static_cohsex
    USE kinds,                           ONLY: dp
    USE kpoint_coulomb_2c,               ONLY: add_ewald_reciprocal,&
@@ -70,8 +83,13 @@ MODULE gw_gamma_q0_corr
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE particle_types,                  ONLY: particle_type
    USE post_scf_bandstructure_types,    ONLY: post_scf_bandstructure_type
+   USE pw_env_types,                    ONLY: pw_env_get,&
+                                              pw_env_type
+   USE pw_pool_types,                   ONLY: pw_pool_type
+   USE pw_types,                        ONLY: pw_r3d_rs_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
+   USE qs_integrate_potential,          ONLY: integrate_v_rspace
    USE qs_kind_types,                   ONLY: get_qs_kind,&
                                               qs_kind_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
@@ -101,7 +119,9 @@ MODULE gw_gamma_q0_corr
              q0_corr_eh_weights, &
              q0_corr_fm_times_rep, &
              q0_corr_minv_c_rep, &
-             q0_corr_add_mo_diag_to_ao
+             q0_corr_add_mo_diag_to_ao, &
+             q0_corr_ao_moment_matrices, &
+             q0_corr_ao_head_sigma
 
 CONTAINS
 
@@ -950,10 +970,17 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'q0_corr_add_folded_to_W'
 
-      INTEGER :: A_at, B_at, handle, i_atom, i_col, i_row, i_t, I_glob, J_glob, k, l, n_atom, n_ea, &
-                 n_out, n_RI, n_w, ncol_local, nrow_local
+      ! TEMPORARY DIAGNOSTIC: 2D kernel groups of the GC_TEST_NO_R / GC_TEST_OFF switches
+      INTEGER, PARAMETER                                 :: gc_head = 1, gc_wing = 2, gc_remh = 3, &
+                                                            gc_remw = 4
+      CHARACTER(LEN=4), DIMENSION(4), PARAMETER          :: gc_tok = ['HEAD', 'WING', 'REMH', 'REMW']
+
+      INTEGER :: A_at, B_at, ff_mode, handle, i_atom, i_col, i_row, i_t, I_glob, J_glob, k, l, n_atom, &
+                 n_ea, n_out, n_RI, n_w, ncol_local, nrow_local
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_RI
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
+      LOGICAL                                            :: ao_head ! TEMPORARY DIAGNOSTIC
+      LOGICAL, DIMENSION(4)                              :: gc_no_r, gc_off ! TEMPORARY DIAGNOSTIC
       REAL(KIND=dp)                                      :: inv_A, inv_sqrt_A, start_time, w_t
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: c, m_z, s_z, v_ab, v_ba
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: coef, frac_atom
@@ -1029,6 +1056,62 @@ CONTAINS
          frac_atom(2, i_atom) = DOT_PRODUCT(bs_env%ri_rs%cell%h_inv(qc%i_par(2), :), particle_set(i_atom)%r)
          atom_of_RI(bs_env%i_RI_start_from_atom(i_atom):bs_env%i_RI_end_from_atom(i_atom)) = i_atom
       END DO
+      ! TEMPORARY DIAGNOSTIC (never for a PR): switches per 2D kernel group, each a comma-separated
+      ! list of HEAD (K_h, K_h1, K_h2), WING (K_w, K_w1), REMH (K^rem_h), REMW (K^rem_w) or ALL
+      ! (a set but empty variable = ALL):
+      !   GC_TEST_NO_R=<list>: the listed groups are looked up at R = 0, as the pair A = B is
+      !   GC_TEST_OFF=<list>:  the listed groups are taken as zero
+      gc_no_r(:) = .FALSE.
+      gc_off(:) = .FALSE.
+      BLOCK
+         CHARACTER(LEN=64)                               :: gc_val
+         CHARACTER(LEN=128)                              :: gc_msg
+         INTEGER                                         :: gc_stat, i_g, i_var
+         LOGICAL, DIMENSION(4)                           :: gc_sel
+
+         DO i_var = 1, 2
+            gc_val = ''
+            IF (i_var == 1) CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_NO_R", VALUE=gc_val, STATUS=gc_stat)
+            IF (i_var == 2) CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_OFF", VALUE=gc_val, STATUS=gc_stat)
+            IF (gc_stat /= 0) CYCLE
+            DO i_g = 1, 4
+               gc_sel(i_g) = LEN_TRIM(gc_val) == 0 .OR. INDEX(gc_val, 'ALL') > 0 .OR. &
+                             INDEX(gc_val, gc_tok(i_g)) > 0
+            END DO
+            IF (i_var == 1) gc_no_r(:) = gc_sel(:)
+            IF (i_var == 2) gc_off(:) = gc_sel(:)
+         END DO
+         IF ((ANY(gc_no_r) .OR. ANY(gc_off)) .AND. bs_env%unit_nr > 0) THEN
+            gc_msg = 'GC_TEST 2D kernels: zero displacement for'
+            IF (.NOT. ANY(gc_no_r)) gc_msg = TRIM(gc_msg)//' none'
+            DO i_g = 1, 4
+               IF (gc_no_r(i_g)) gc_msg = TRIM(gc_msg)//' '//gc_tok(i_g)
+            END DO
+            gc_msg = TRIM(gc_msg)//', switched off:'
+            IF (.NOT. ANY(gc_off)) gc_msg = TRIM(gc_msg)//' none'
+            DO i_g = 1, 4
+               IF (gc_off(i_g)) gc_msg = TRIM(gc_msg)//' '//gc_tok(i_g)
+            END DO
+            WRITE (bs_env%unit_nr, '(T2,A)') TRIM(gc_msg)
+         END IF
+      END BLOCK
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_FF replaces the table-based HEAD group (K_h, K_h1, K_h2) by the
+      ! node sum with the form factors of the RI functions (q0_corr_add_ff_head)
+      ff_mode = q0_corr_ff_mode()
+      IF (ff_mode /= q0_corr_ff_off) gc_off(gc_head) = .TRUE.
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_AO (qc%ao_head, set by q0_corr_ao_moment_matrices) keeps the
+      ! atom-pair kernel K_i for Σ^c (q0_corr_ao_head_sigma) and adds nothing to W (no head, no wings)
+      ao_head = qc%ao_head
+      IF (ao_head) THEN
+         IF (qc%static) CPABORT("GC_TEST_AO: not implemented for static COHSEX")
+         IF (ff_mode /= q0_corr_ff_off) CPABORT("GC_TEST_AO cannot be combined with GC_TEST_FF")
+         IF (bs_env%unit_nr > 0 .AND. qc%ao_head_inner) WRITE (bs_env%unit_nr, '(T2,A)') &
+            'GC_TEST_AO: 2D head applied to Sigma_c in the AO basis (exact pair charges), INNER '// &
+            '(K on the G indices); W unchanged'
+         IF (bs_env%unit_nr > 0 .AND. .NOT. qc%ao_head_inner) WRITE (bs_env%unit_nr, '(T2,A)') &
+            'GC_TEST_AO: 2D head applied to Sigma_c in the AO basis (exact pair charges), OUTER '// &
+            '(K on the indices of O^k G O^l); W unchanged'
+      END IF
       ALLOCATE (m_z(n_RI), s_z(n_RI))
       CALL q0_corr_z_moments(qs_env, m_z, s_z)
       n_ea = 3*n_atom
@@ -1046,7 +1129,8 @@ CONTAINS
       coef(:, 2) = m_z(:)
       coef(:, 3) = s_z(:)
       CALL cp_fm_create(fm_F_a, struct_F)
-      CALL q0_corr_minv_c_atom_columns(bs_env, coef, atom_of_RI, n_atom, fm_F_a)
+      ! TEMPORARY DIAGNOSTIC: F_a not needed for GC_TEST_AO
+      IF (.NOT. ao_head) CALL q0_corr_minv_c_atom_columns(bs_env, coef, atom_of_RI, n_atom, fm_F_a)
 
       ! 3. K_aa,i = Σ_j c_ij K_aa(iω_j) (c_ij = w2t_ij) per output i and K_Ta(iω_j) per frequency
       !    j on their local elements
@@ -1060,7 +1144,7 @@ CONTAINS
                           row_indices=row_indices, col_indices=col_indices)
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(dynamic, 4) &
 !$OMP          SHARED(ncol_local, nrow_local, row_indices, col_indices, fm_K_aa, fm_K_Ta, bs_env, qc, &
-!$OMP                 frac_atom, n_out, n_w, inv_A, inv_sqrt_A) &
+!$OMP                 frac_atom, n_out, n_w, inv_A, inv_sqrt_A, gc_no_r, gc_off) &
 !$OMP          PRIVATE(i_col, i_row, I_glob, J_glob, A_at, B_at, k, l, v_ab, v_ba, i_t)
       DO i_col = 1, ncol_local
          J_glob = col_indices(i_col)
@@ -1085,42 +1169,71 @@ CONTAINS
       END DO
 !$OMP END PARALLEL DO
 
-      ! 4. H_i = Σ_j c_ij F_T(iω_j) K_Ta(iω_j)
-      ALLOCATE (fm_H(n_out))
-      DO i_t = 1, n_out
-         CALL cp_fm_create(fm_H(i_t), struct_F, set_zero=.TRUE.)
-      END DO
-      CALL cp_fm_create(fm_F_T, struct_F)
-      CALL cp_fm_create(fm_tmp, struct_F)
-      DO k = 1, n_w
-         ! F_T(iω_k) = M⁺_c E_T(iω_k), E_T(P, (A,α)) = T_Pα(iω_k) on the atom of P
-         coef(:, 1:3) = qc%T_RI(:, 1:3, k)
-         CALL q0_corr_minv_c_atom_columns(bs_env, coef, atom_of_RI, n_atom, fm_F_T)
-         CALL parallel_gemm('N', 'N', n_RI, n_ea, n_ea, 1.0_dp, fm_F_T, fm_K_Ta(k), 0.0_dp, fm_tmp)
+      ! TEMPORARY DIAGNOSTIC (GC_TEST_AO): K_i replicated for Σ^c, W unchanged; ΔW = E_a K_i E_aᵀ
+      ! with the K_i = fm_K_aa(i) of step 5 (W_f,i += F_a K_i F_aᵀ, F_a = M⁺_c E_a)
+      IF (ao_head) THEN
+         IF (ALLOCATED(qc%K_aa_ao)) DEALLOCATE (qc%K_aa_ao)
+         ALLOCATE (qc%K_aa_ao(n_ea, n_ea, n_out))
+         qc%K_aa_ao(:, :, :) = 0.0_dp
          DO i_t = 1, n_out
-            CALL cp_fm_scale_and_add(1.0_dp, fm_H(i_t), qc%w2t(i_t, k), fm_tmp)
+            DO i_col = 1, ncol_local
+               DO i_row = 1, nrow_local
+                  qc%K_aa_ao(row_indices(i_row), col_indices(i_col), i_t) = &
+                     fm_K_aa(i_t)%local_data(i_row, i_col)
+               END DO
+            END DO
          END DO
-      END DO
-      CALL cp_fm_release(fm_F_T)
-      CALL cp_fm_release(fm_tmp)
-      DO i_t = 1, n_w
-         CALL cp_fm_release(fm_K_Ta(i_t))
-      END DO
+         CALL bs_env%para_env%sum(qc%K_aa_ao)
+         DO i_t = 1, n_w
+            IF (i_t <= n_out) CALL cp_fm_release(fm_K_aa(i_t))
+            CALL cp_fm_release(fm_K_Ta(i_t))
+         END DO
+         DEALLOCATE (fm_K_aa, fm_K_Ta)
+      ELSE
 
-      ! 5. Y_i = ½ F_a K_aa,i + H_i,  W_f,i += Y_i F_aᵀ + F_a Y_iᵀ
-      DO i_t = 1, n_out
-         CALL parallel_gemm('N', 'N', n_RI, n_ea, n_ea, 0.5_dp, fm_F_a, fm_K_aa(i_t), 1.0_dp, fm_H(i_t))
-         CALL cp_fm_release(fm_K_aa(i_t))
-         CALL parallel_gemm('N', 'T', n_RI, n_RI, n_ea, 1.0_dp, fm_H(i_t), fm_F_a, 1.0_dp, &
-                            fm_W_folded_time(i_t))
-         CALL parallel_gemm('N', 'T', n_RI, n_RI, n_ea, 1.0_dp, fm_F_a, fm_H(i_t), 1.0_dp, &
-                            fm_W_folded_time(i_t))
-         CALL cp_fm_release(fm_H(i_t))
-      END DO
-      DEALLOCATE (fm_H, fm_K_aa, fm_K_Ta)
+         ! 4. H_i = Σ_j c_ij F_T(iω_j) K_Ta(iω_j)
+         ALLOCATE (fm_H(n_out))
+         DO i_t = 1, n_out
+            CALL cp_fm_create(fm_H(i_t), struct_F, set_zero=.TRUE.)
+         END DO
+         CALL cp_fm_create(fm_F_T, struct_F)
+         CALL cp_fm_create(fm_tmp, struct_F)
+         DO k = 1, n_w
+            ! F_T(iω_k) = M⁺_c E_T(iω_k), E_T(P, (A,α)) = T_Pα(iω_k) on the atom of P
+            coef(:, 1:3) = qc%T_RI(:, 1:3, k)
+            CALL q0_corr_minv_c_atom_columns(bs_env, coef, atom_of_RI, n_atom, fm_F_T)
+            CALL parallel_gemm('N', 'N', n_RI, n_ea, n_ea, 1.0_dp, fm_F_T, fm_K_Ta(k), 0.0_dp, fm_tmp)
+            DO i_t = 1, n_out
+               CALL cp_fm_scale_and_add(1.0_dp, fm_H(i_t), qc%w2t(i_t, k), fm_tmp)
+            END DO
+         END DO
+         CALL cp_fm_release(fm_F_T)
+         CALL cp_fm_release(fm_tmp)
+         DO i_t = 1, n_w
+            CALL cp_fm_release(fm_K_Ta(i_t))
+         END DO
+
+         ! 5. Y_i = ½ F_a K_aa,i + H_i,  W_f,i += Y_i F_aᵀ + F_a Y_iᵀ
+         DO i_t = 1, n_out
+            CALL parallel_gemm('N', 'N', n_RI, n_ea, n_ea, 0.5_dp, fm_F_a, fm_K_aa(i_t), 1.0_dp, fm_H(i_t))
+            CALL cp_fm_release(fm_K_aa(i_t))
+            CALL parallel_gemm('N', 'T', n_RI, n_RI, n_ea, 1.0_dp, fm_H(i_t), fm_F_a, 1.0_dp, &
+                               fm_W_folded_time(i_t))
+            CALL parallel_gemm('N', 'T', n_RI, n_RI, n_ea, 1.0_dp, fm_F_a, fm_H(i_t), 1.0_dp, &
+                               fm_W_folded_time(i_t))
+            CALL cp_fm_release(fm_H(i_t))
+         END DO
+         DEALLOCATE (fm_H, fm_K_aa, fm_K_Ta)
+      END IF ! TEMPORARY DIAGNOSTIC: GC_TEST_AO
       CALL cp_fm_release(fm_F_a)
       CALL cp_fm_struct_release(struct_F)
       CALL cp_fm_struct_release(struct_aa)
+
+      ! TEMPORARY DIAGNOSTIC: head of the zone cell with the form factors of the RI functions
+      IF (ff_mode /= q0_corr_ff_off) THEN
+         CALL q0_corr_add_ff_head(bs_env, qs_env, ff_mode, c, m_z, s_z, frac_atom, atom_of_RI, &
+                                  gc_no_r(gc_head), fm_W_folded_time)
+      END IF
 
       ! The correction is now inside W; its ingredients are dead.
       DEALLOCATE (qc%K_head, qc%K_wing, qc%T_RI)
@@ -1144,20 +1257,24 @@ CONTAINS
 !> \param X first atom
 !> \param Y second atom
 !> \param n table points per direction
+!> \param grp kernel group of the look-up (TEMPORARY DIAGNOSTIC: R = 0 if gc_no_r(grp))
 !> \param idx table indices
 !> \param wt weights
 ! **************************************************************************************************
-      SUBROUTINE pair_stencil(X, Y, n, idx, wt)
-         INTEGER, INTENT(IN)                                :: X, Y, n
+      SUBROUTINE pair_stencil(X, Y, n, grp, idx, wt)
+         INTEGER, INTENT(IN)                                :: X, Y, n, grp
          INTEGER, DIMENSION(4), INTENT(OUT)                 :: idx
          REAL(KIND=dp), DIMENSION(4), INTENT(OUT)           :: wt
 
          INTEGER                                            :: a, b
          INTEGER, DIMENSION(2)                              :: i_u, i_v
-         REAL(KIND=dp), DIMENSION(2)                        :: w_u, w_v
+         REAL(KIND=dp), DIMENSION(2)                        :: d_XY, w_u, w_v
 
-         CALL q0_corr_image_stencil(frac_atom(1, X) - frac_atom(1, Y), n, i_u, w_u)
-         CALL q0_corr_image_stencil(frac_atom(2, X) - frac_atom(2, Y), n, i_v, w_v)
+         d_XY(:) = frac_atom(:, X) - frac_atom(:, Y)
+         ! TEMPORARY DIAGNOSTIC: look-up at zero in-plane displacement
+         IF (gc_no_r(grp)) d_XY(:) = 0.0_dp
+         CALL q0_corr_image_stencil(d_XY(1), n, i_u, w_u)
+         CALL q0_corr_image_stencil(d_XY(2), n, i_v, w_v)
          DO b = 1, 2
             DO a = 1, 2
                idx(a + 2*(b - 1)) = 1 + i_u(a) + n*i_v(b)
@@ -1187,8 +1304,10 @@ CONTAINS
          kl = 10*MIN(k, l) + MAX(k, l)
          IF (kl == 23 .OR. kl == 33) RETURN
          ! K(R_XY) = Σ_p wt_p K(idx_p)
-         CALL pair_stencil(X, Y, q0_corr_n_tab_slab, idx, wt)
+         CALL pair_stencil(X, Y, q0_corr_n_tab_slab, gc_head, idx, wt)
          DO p = 1, 4
+            ! TEMPORARY DIAGNOSTIC: HEAD switched off
+            IF (gc_off(gc_head)) EXIT
             SELECT CASE (kl)
             CASE (11)
                v(:) = v(:) + wt(p)*qc%K_head(idx(p), :)
@@ -1203,8 +1322,9 @@ CONTAINS
          ! (s_P c_Q + c_P s_Q)/2: half of K_h2 in each of the c s and s c entries
          IF (kl == 13) v(:) = 0.5_dp*v(:)
          ! remainder outside the cell, charge-charge only, per pair of form-factor classes
-         IF (kl == 11) THEN
-            CALL pair_stencil(X, Y, q0_corr_n_tab_rem, idx, wt)
+         ! TEMPORARY DIAGNOSTIC: REMH switched off
+         IF (kl == 11 .AND. .NOT. gc_off(gc_remh)) THEN
+            CALL pair_stencil(X, Y, q0_corr_n_tab_rem, gc_remh, idx, wt)
             cls_lo = MIN(qc%atom_class(X), qc%atom_class(Y))
             cls_hi = MAX(qc%atom_class(X), qc%atom_class(Y))
             i_pair = cls_lo + cls_hi*(cls_hi - 1)/2
@@ -1256,9 +1376,11 @@ CONTAINS
          REAL(KIND=dp), DIMENSION(4)                        :: wt
 
          ! K(R_XY) = Σ_p wt_p K(idx_p)
-         CALL pair_stencil(X, Y, q0_corr_n_tab_slab, idx, wt)
+         CALL pair_stencil(X, Y, q0_corr_n_tab_slab, gc_wing, idx, wt)
          v(:) = 0.0_dp
          DO p = 1, 4
+            ! TEMPORARY DIAGNOSTIC: WING switched off
+            IF (gc_off(gc_wing)) EXIT
             IF (l == 1) THEN
                v(:) = v(:) + wt(p)*qc%K_wing(idx(p), alpha, :)
             ELSE
@@ -1269,8 +1391,9 @@ CONTAINS
          IF (l /= 1) v(:) = -v(:)
          ! remainder of the in-plane α = i_par(j_par), stored as component j_par
          j_par = FINDLOC(qc%i_par, alpha, DIM=1)
-         IF (l == 1 .AND. j_par > 0) THEN
-            CALL pair_stencil(X, Y, q0_corr_n_tab_rem, idx, wt)
+         ! TEMPORARY DIAGNOSTIC: REMW switched off
+         IF (l == 1 .AND. j_par > 0 .AND. .NOT. gc_off(gc_remw)) THEN
+            CALL pair_stencil(X, Y, q0_corr_n_tab_rem, gc_remw, idx, wt)
             DO p = 1, 4
                v(:) = v(:) + wt(p)*qc%K_rem_wing(idx(p), j_par, :, qc%atom_class(Z))
             END DO
@@ -1278,6 +1401,259 @@ CONTAINS
       END SUBROUTINE wing_kernel
 
    END SUBROUTINE q0_corr_add_folded_to_W
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC (GC_TEST_FF): slab head of the zone cell around Γ as a sum over the
+!>        nodes q_n of q0_corr_tabulate (qc%ff_q, weights κ_n(iω) = qc%ff_kappa), with the form
+!>        factors γ_P(q) of the RI functions about their atoms (q0_corr_form_factors_nodes):
+!>
+!>          ΔW_PQ,i = (1/A) Σ_n κ̃_{i,n} Re[γ_P(q_n) γ_Q(q_n)* Ψ_AB(q_n)],  κ̃_{i,n} = Σ_k w2t_ik κ_n(iω_k),
+!>          Ψ_AB(q) = Σ_images w e^{i q·R},  R = u_1 a_{i_par(1)} + u_2 a_{i_par(2)},
+!>
+!>        A, B the atoms of P, Q and u_c the minimum images of frac_atom(c, A) − frac_atom(c, B)
+!>        (q0_corr_min_images; two images of weight 1/2 at a tie). Folded as
+!>        W_f,i += M⁺_c ΔW_i M⁺_c. Per atom pair the local block is one DGEMM,
+!>        Re[γ_P h_Q] = Re γ_P Re h_Q − Im γ_P Im h_Q with h_Q(n) = κ̃_{i,n} Ψ_AB(q_n) γ_Q(q_n)*.
+!>        Mode ATOM2 (debug): Σ_n κ̃_{i,n} Re Ψ_AB(q_n) [c_P c_Q − q_n (m_P c_Q + c_P m_Q)
+!>        + q_n² (m_P m_Q + (s_P c_Q + c_P s_Q)/2)], the second-order form of the tables, as the DGEMM
+!>        [c_P | m_P | s_P] [h1_Q; h2_Q; h3_Q]; it must reproduce the table-based head up to quadrature
+!>        and table interpolation.
+!>        Prints the self-checks γ_P(0) = c_P (EXACT), γ_P(q) = c_P − q m_P + q² s_P/2 + O(q³)
+!>        (ZEXACT) and Σ_n κ_n(iω_1) against the table K_h(R = 0, iω_1).
+!> \param bs_env band-structure environment; uses and releases qc%ff_q, qc%ff_kappa
+!> \param qs_env QS environment, for the RI_AUX basis and the atom heights
+!> \param ff_mode q0_corr_ff_atom, q0_corr_ff_zexact, q0_corr_ff_exact or q0_corr_ff_atom2
+!> \param c charges c_P (self-checks, ATOM2)
+!> \param m_z moments m_P (self-check, ATOM2)
+!> \param s_z moments s_P (self-check, ATOM2)
+!> \param frac_atom fractional in-plane atom positions along a_{i_par(1)}, a_{i_par(2)}
+!> \param atom_of_RI atom of every RI function
+!> \param no_r R = 0 for every pair (GC_TEST_NO_R=HEAD)
+!> \param fm_W_folded_time M⁺ W_i M⁺ per output i; the folded head is added
+! **************************************************************************************************
+   SUBROUTINE q0_corr_add_ff_head(bs_env, qs_env, ff_mode, c, m_z, s_z, frac_atom, atom_of_RI, &
+                                  no_r, fm_W_folded_time)
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      INTEGER, INTENT(IN)                                :: ff_mode
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: c, m_z, s_z
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: frac_atom
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: atom_of_RI
+      LOGICAL, INTENT(IN)                                :: no_r
+      TYPE(cp_fm_type), DIMENSION(:), INTENT(INOUT)      :: fm_W_folded_time
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'q0_corr_add_ff_head'
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_FF_NOMIC (set) = pair phase from the plain difference of the
+      ! home-cell atom positions (wrapped into [0, 1)), no minimum image, no tie averaging
+      INTEGER                                            :: nomic_stat
+      LOGICAL                                            :: nomic
+      CHARACTER(LEN=6), DIMENSION(4), PARAMETER          :: mode_name = ['ATOM  ', 'ZEXACT', 'EXACT ', &
+                                                                         'ATOM2 ']
+      REAL(KIND=dp), PARAMETER                           :: q_check = 1.0E-3_dp
+
+      COMPLEX(KIND=dp)                                   :: h_q
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: psi
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: gamma_chk, gamma_ff
+      INTEGER :: A_at, a_u, B_at, b_v, handle, i_c, i_col, i_n, i_pair, i_row, i_seg, i_t, j_seg, &
+                 n_cseg, n_kk, n_node, n_out, n_RI, n_rseg, nc, ncol_local, nr, nrow_local
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cseg, rseg
+      INTEGER, DIMENSION(2)                              :: i_p, n_img
+      INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
+      REAL(KIND=dp)                                      :: err_q0, err_qs, inv_A, k_sum, k_tab, q_n, &
+                                                            re_psi
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: blk, g_rows, h, kappa_t, q_chk
+      REAL(KIND=dp), DIMENSION(2)                        :: d_ab, w_p
+      REAL(KIND=dp), DIMENSION(2, 2)                     :: u_img, w_img
+      REAL(KIND=dp), DIMENSION(3)                        :: R_cart
+      TYPE(cp_fm_type)                                   :: fm_dW, fm_tmp
+      TYPE(cp_fm_type), POINTER                          :: fm_Minv_c
+      TYPE(q0_corr_type), POINTER                        :: qc
+
+      CALL timeset(routineN, handle)
+
+      qc => bs_env%q0_corr
+      CPASSERT(ALLOCATED(qc%ff_q) .AND. ALLOCATED(qc%ff_kappa))
+      n_RI = bs_env%n_RI
+      n_out = SIZE(qc%w2t, 1)
+      n_node = SIZE(qc%ff_q, 2)
+      inv_A = 1.0_dp/qc%measure
+
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_FF_NOMIC
+      CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_FF_NOMIC", STATUS=nomic_stat)
+      nomic = (nomic_stat == 0)
+      IF (nomic .AND. bs_env%unit_nr > 0) WRITE (bs_env%unit_nr, '(T2,A)') &
+         'GC_TEST_FF_NOMIC: pair phase e^{iq·(R_A − R_B)} of home-cell positions, no minimum image'
+
+      ! self-checks: (1) γ_P(0) = c_P (EXACT); (2) γ_P(q) − (c_P − q m_P + q² s_P/2) = O(q³) (ZEXACT)
+      ! at |q| = q_check along the first node; (3) Σ_n κ_n(iω_1) against the table K_h(R = 0, iω_1)
+      ALLOCATE (q_chk(3, 1), gamma_chk(n_RI, 1))
+      q_chk(:, 1) = 0.0_dp
+      CALL q0_corr_form_factors_nodes(qs_env, q0_corr_ff_exact, q_chk, gamma_chk)
+      err_q0 = MAXVAL(ABS(gamma_chk(:, 1) - c(:)))
+      q_chk(:, 1) = q_check*qc%ff_q(:, 1)/NORM2(qc%ff_q(:, 1))
+      CALL q0_corr_form_factors_nodes(qs_env, q0_corr_ff_zexact, q_chk, gamma_chk)
+      err_qs = MAXVAL(ABS(gamma_chk(:, 1) - (c(:) - q_check*m_z(:) + 0.5_dp*q_check**2*s_z(:))))
+      DEALLOCATE (q_chk, gamma_chk)
+      k_sum = SUM(qc%ff_kappa(:, 1))
+      ! K_h(R = 0) by the bilinear stencil of the table (R = 0 is not a table point)
+      CALL q0_corr_image_stencil(0.0_dp, q0_corr_n_tab_slab, i_p, w_p)
+      k_tab = 0.0_dp
+      DO b_v = 1, 2
+         DO a_u = 1, 2
+            k_tab = k_tab + w_p(a_u)*w_p(b_v)*qc%K_head(1 + i_p(a_u) + q0_corr_n_tab_slab*i_p(b_v), 1)
+         END DO
+      END DO
+      IF (bs_env%unit_nr > 0) THEN
+         WRITE (bs_env%unit_nr, '(T2,A,ES12.4,A,ES12.4)') 'GC_TEST_FF check: EXACT max_P |γ_P(0) − c_P| =', &
+            err_q0, '   max_P |c_P| =', MAXVAL(ABS(c))
+         WRITE (bs_env%unit_nr, '(T2,A,ES9.2,A,ES12.4)') 'GC_TEST_FF check: ZEXACT |q| =', q_check, &
+            ', max_P |γ_P(q) − (c − q m + q² s/2)| =', err_qs
+         WRITE (bs_env%unit_nr, '(T2,A,ES16.8,A,ES16.8)') 'GC_TEST_FF check: Σ_n κ_n(iω_1) =', k_sum, &
+            '   table K_h(R=0, iω_1) =', k_tab
+         WRITE (bs_env%unit_nr, '(T2,A,A,A,I8)') 'GC_TEST_FF head of the zone cell: mode ', &
+            TRIM(mode_name(ff_mode)), ', nodes', n_node
+      END IF
+
+      ! γ_P(q_n) of the mode, replicated
+      ALLOCATE (gamma_ff(n_RI, n_node))
+      IF (ff_mode == q0_corr_ff_atom2) THEN
+         CALL q0_corr_form_factors_nodes(qs_env, q0_corr_ff_atom, qc%ff_q, gamma_ff)
+      ELSE
+         CALL q0_corr_form_factors_nodes(qs_env, ff_mode, qc%ff_q, gamma_ff)
+      END IF
+      ! κ̃_{i,n} = Σ_k w2t_ik κ_n(iω_k)
+      ALLOCATE (kappa_t(n_node, n_out))
+      kappa_t(:, :) = MATMUL(qc%ff_kappa, TRANSPOSE(qc%w2t))
+
+      CALL cp_fm_create(fm_dW, bs_env%fm_struct_RI_RI)
+      CALL cp_fm_create(fm_tmp, bs_env%fm_struct_RI_RI)
+      CALL cp_fm_get_info(fm_dW, nrow_local=nrow_local, ncol_local=ncol_local, &
+                          row_indices=row_indices, col_indices=col_indices)
+
+      ! local rows (columns) of one atom are a contiguous range of local indices: segments
+      ! rseg(i) .. rseg(i + 1) − 1 (cseg likewise)
+      ALLOCATE (rseg(nrow_local + 1), cseg(ncol_local + 1))
+      n_rseg = 0
+      DO i_row = 1, nrow_local
+         IF (i_row > 1) THEN
+            IF (atom_of_RI(row_indices(i_row)) == atom_of_RI(row_indices(i_row - 1))) CYCLE
+         END IF
+         n_rseg = n_rseg + 1
+         rseg(n_rseg) = i_row
+      END DO
+      rseg(n_rseg + 1) = nrow_local + 1
+      n_cseg = 0
+      DO i_col = 1, ncol_local
+         IF (i_col > 1) THEN
+            IF (atom_of_RI(col_indices(i_col)) == atom_of_RI(col_indices(i_col - 1))) CYCLE
+         END IF
+         n_cseg = n_cseg + 1
+         cseg(n_cseg) = i_col
+      END DO
+      cseg(n_cseg + 1) = ncol_local + 1
+
+      ! [Re γ_P | −Im γ_P] on the local rows (ATOM2: [c_P | m_P | s_P])
+      n_kk = 2
+      IF (ff_mode == q0_corr_ff_atom2) n_kk = 3
+      ALLOCATE (g_rows(MAX(nrow_local, 1), n_kk*n_node))
+      DO i_row = 1, nrow_local
+         IF (ff_mode == q0_corr_ff_atom2) THEN
+            g_rows(i_row, 1:n_node) = c(row_indices(i_row))
+            g_rows(i_row, n_node + 1:2*n_node) = m_z(row_indices(i_row))
+            g_rows(i_row, 2*n_node + 1:3*n_node) = s_z(row_indices(i_row))
+         ELSE
+            g_rows(i_row, 1:n_node) = REAL(gamma_ff(row_indices(i_row), :), KIND=dp)
+            g_rows(i_row, n_node + 1:2*n_node) = -AIMAG(gamma_ff(row_indices(i_row), :))
+         END IF
+      END DO
+
+      fm_Minv_c => q0_corr_minv_c(bs_env)
+      DO i_t = 1, n_out
+         CALL cp_fm_set_all(fm_dW, 0.0_dp)
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          PRIVATE(i_pair, i_seg, j_seg, A_at, B_at, d_ab, u_img, w_img, n_img, a_u, b_v, R_cart, &
+!$OMP                  i_n, psi, h, h_q, nr, nc, i_c, i_col, blk, q_n, re_psi) &
+!$OMP          SHARED(n_rseg, n_cseg, rseg, cseg, atom_of_RI, row_indices, col_indices, frac_atom, &
+!$OMP                 no_r, bs_env, qc, n_node, ncol_local, kappa_t, i_t, gamma_ff, g_rows, nrow_local, &
+!$OMP                 inv_A, fm_dW, n_kk, ff_mode, c, m_z, s_z, nomic)
+         ALLOCATE (psi(n_node), h(n_kk*n_node, MAX(ncol_local, 1)), blk(MAX(nrow_local, 1), MAX(ncol_local, 1)))
+!$OMP DO SCHEDULE(dynamic)
+         DO i_pair = 1, n_rseg*n_cseg
+            i_seg = MOD(i_pair - 1, n_rseg) + 1
+            j_seg = (i_pair - 1)/n_rseg + 1
+            A_at = atom_of_RI(row_indices(rseg(i_seg)))
+            B_at = atom_of_RI(col_indices(cseg(j_seg)))
+            ! Ψ_AB(q_n) = Σ_images w e^{i q_n·R}
+            d_ab(:) = frac_atom(:, A_at) - frac_atom(:, B_at)
+            IF (no_r) d_ab(:) = 0.0_dp
+            IF (nomic) THEN
+               ! TEMPORARY DIAGNOSTIC: R_A − R_B from the wrapped home-cell fractions, one image of weight 1
+               d_ab(:) = (frac_atom(:, A_at) - FLOOR(frac_atom(:, A_at))) - &
+                         (frac_atom(:, B_at) - FLOOR(frac_atom(:, B_at)))
+               IF (no_r) d_ab(:) = 0.0_dp
+               u_img(1, :) = d_ab(:)
+               w_img(1, :) = 1.0_dp
+               n_img(:) = 1
+            ELSE
+               CALL q0_corr_min_images(d_ab(1), u_img(:, 1), w_img(:, 1), n_img(1))
+               CALL q0_corr_min_images(d_ab(2), u_img(:, 2), w_img(:, 2), n_img(2))
+            END IF
+            psi(:) = (0.0_dp, 0.0_dp)
+            DO b_v = 1, n_img(2)
+               DO a_u = 1, n_img(1)
+                  R_cart(:) = u_img(a_u, 1)*bs_env%hmat(:, qc%i_par(1)) + &
+                              u_img(b_v, 2)*bs_env%hmat(:, qc%i_par(2))
+                  DO i_n = 1, n_node
+                     psi(i_n) = psi(i_n) + w_img(a_u, 1)*w_img(b_v, 2)* &
+                                EXP(CMPLX(0.0_dp, DOT_PRODUCT(qc%ff_q(:, i_n), R_cart), KIND=dp))
+                  END DO
+               END DO
+            END DO
+            ! h_Q(n) = κ̃_{i,n} Ψ_AB(q_n) γ_Q(q_n)*, stored as [Re h; Im h]
+            nr = rseg(i_seg + 1) - rseg(i_seg)
+            nc = cseg(j_seg + 1) - cseg(j_seg)
+            DO i_c = 1, nc
+               i_col = cseg(j_seg) + i_c - 1
+               IF (ff_mode == q0_corr_ff_atom2) THEN
+                  ! h1 = κ̃ Re Ψ (c − q m + q² s/2),  h2 = κ̃ Re Ψ (−q c + q² m),  h3 = κ̃ Re Ψ q² c/2
+                  DO i_n = 1, n_node
+                     q_n = NORM2(qc%ff_q(:, i_n))
+                     re_psi = kappa_t(i_n, i_t)*REAL(psi(i_n), KIND=dp)
+                     h(i_n, i_c) = re_psi*(c(col_indices(i_col)) - q_n*m_z(col_indices(i_col)) + &
+                                           0.5_dp*q_n**2*s_z(col_indices(i_col)))
+                     h(n_node + i_n, i_c) = re_psi*(-q_n*c(col_indices(i_col)) + q_n**2*m_z(col_indices(i_col)))
+                     h(2*n_node + i_n, i_c) = re_psi*0.5_dp*q_n**2*c(col_indices(i_col))
+                  END DO
+               ELSE
+                  DO i_n = 1, n_node
+                     h_q = kappa_t(i_n, i_t)*psi(i_n)*CONJG(gamma_ff(col_indices(i_col), i_n))
+                     h(i_n, i_c) = REAL(h_q, KIND=dp)
+                     h(n_node + i_n, i_c) = AIMAG(h_q)
+                  END DO
+               END IF
+            END DO
+            ! ΔW(P∈A, Q∈B) = (1/A) [Re γ_P | −Im γ_P] [Re h_Q; Im h_Q]
+            CALL dgemm('N', 'N', nr, nc, n_kk*n_node, inv_A, g_rows(rseg(i_seg):rseg(i_seg + 1) - 1, :), nr, &
+                       h, n_kk*n_node, 0.0_dp, blk, SIZE(blk, 1))
+            fm_dW%local_data(rseg(i_seg):rseg(i_seg + 1) - 1, cseg(j_seg):cseg(j_seg + 1) - 1) = blk(1:nr, 1:nc)
+         END DO
+!$OMP END DO
+         DEALLOCATE (psi, h, blk)
+!$OMP END PARALLEL
+         ! W_f,i += M⁺_c ΔW_i M⁺_c
+         CALL parallel_gemm('N', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_dW, fm_Minv_c, 0.0_dp, fm_tmp)
+         CALL parallel_gemm('N', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_Minv_c, fm_tmp, 1.0_dp, &
+                            fm_W_folded_time(i_t))
+      END DO
+
+      CALL cp_fm_release(fm_dW)
+      CALL cp_fm_release(fm_tmp)
+      DEALLOCATE (gamma_ff, kappa_t, rseg, cseg, g_rows)
+      DEALLOCATE (qc%ff_q, qc%ff_kappa)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE q0_corr_add_ff_head
 
 ! **************************************************************************************************
 !> \brief Wire: adds the Γ-point correction to the folded W, fm_W_folded_time(i_t) = M⁺ W(iτ_t) M⁺,
@@ -1620,4 +1996,334 @@ CONTAINS
       CALL cp_fm_release(fm_C_scaled)
 
    END SUBROUTINE add_SC_diag_SCt
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC (GC_TEST_AO): AO matrices of the slab head with exact pair charges and
+!>        out-of-plane moments (Γ-point matrices of the periodic cell, layout of fm_s_Gamma),
+!>
+!>          O^1_λµ = S_λµ,   O^2_λµ = ⟨λ| |z − z_s| |µ⟩,   O^3_λµ = ⟨λ| (z − z_s)² |µ⟩,
+!>
+!>        z = r_{i_normal}, z_s the sheet plane of slab_atom_heights and z − z_s taken by the minimum
+!>        image along the normal with the period l_z of slab_atom_heights. O^2, O^3 are integrated on
+!>        the real-space grid of the SCF (integrate_v_rspace, the potential pre-multiplied by the
+!>        volume element as in qs_ks_methods):
+!>
+!>          O^v_λµ = Σ_r ϕ_λ(r) [v(r) ΔV] ϕ_µ(r),
+!>
+!>        so they are built here, before the SCF grids and task lists are released. Self-check:
+!>        v = 1 must reproduce S. Plausibility: Tr(O^k D)/Tr(S D), D = Σ_i^occ C_µi C_νi.
+!>        Does nothing unless GC_TEST_AO is set and the cell has two periodic directions (RI-RS
+!>        Γ-only G0W0 only); sets q0_corr%ao_head.
+!> \param qs_env QS environment (pw_env, task list, matrix_s, neighbor list, particles, cell)
+!> \param bs_env band-structure environment (fm_s_Gamma, MOs of the plausibility check)
+! **************************************************************************************************
+   SUBROUTINE q0_corr_ao_moment_matrices(qs_env, bs_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'q0_corr_ao_moment_matrices'
+
+      CHARACTER(LEN=16)                                  :: env_val
+
+      INTEGER                                            :: env_stat, handle, i, i_normal, i_v, j, k, &
+                                                            n_ao, n_occ
+      INTEGER, DIMENSION(2)                              :: i_par
+      INTEGER, DIMENSION(2, 3)                           :: bo
+      INTEGER, DIMENSION(3)                              :: lb
+      REAL(KIND=dp)                                      :: dvol, dz, l_z, max_dev, max_s, start_time, &
+                                                            tr_m, tr_q, tr_s, z_sheet
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: z_atom
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: dh
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(cp_fm_type)                                   :: fm_D, fm_v
+      TYPE(dbcsr_p_type)                                 :: mat_v
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(dbcsr_type), TARGET                           :: matrix_v
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_orb
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: v_rspace
+      TYPE(q0_corr_type), POINTER                        :: qc
+
+      ! TEMPORARY DIAGNOSTIC: GC_TEST_AO (set; value INNER selects the old inner-index variant)
+      CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_AO", VALUE=env_val, STATUS=env_stat)
+      IF (env_stat /= 0) RETURN
+      bs_env%q0_corr%ao_head_inner = (TRIM(ADJUSTL(env_val)) == "INNER")
+      IF (.NOT. bs_env%gamma_point_W .OR. COUNT(bs_env%periodic /= 0) /= 2) RETURN
+      IF (bs_env%gw_implementation /= ri_rs_Gamma) &
+         CPABORT("GC_TEST_AO: only for the RI-RS Gamma-only G0W0 (not static COHSEX, not tensor)")
+      IF (bs_env%gw_flavour /= G0W0) CPABORT("GC_TEST_AO: not implemented for evGW0")
+
+      CALL timeset(routineN, handle)
+      start_time = m_walltime()
+      qc => bs_env%q0_corr
+
+      NULLIFY (pw_env, matrix_s, sab_orb, particle_set, cell, dft_control, auxbas_pw_pool)
+      CALL get_qs_env(qs_env, pw_env=pw_env, matrix_s=matrix_s, sab_orb=sab_orb, &
+                      particle_set=particle_set, cell=cell, dft_control=dft_control)
+      IF (dft_control%qs_control%gapw) CPABORT("GC_TEST_AO: GPW only (AO products on the grid)")
+      CPASSERT(dft_control%nimages == 1)
+
+      ! sheet plane z_s and period l_z along the normal, as for the RI moments (q0_corr_z_moments)
+      CALL q0_corr_slab_axes(cell%perd, i_par, i_normal)
+      ALLOCATE (z_atom(SIZE(particle_set)))
+      CALL slab_atom_heights(particle_set, cell, z_atom, z_sheet)
+      l_z = cell%hmat(i_normal, i_normal)
+      DEALLOCATE (z_atom)
+
+      ! grid function on the auxiliary basis grid: point (i, j, k) at Σ_d dh(:, d) (n_d − lb_d)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
+      CALL auxbas_pw_pool%create_pw(v_rspace)
+      dvol = v_rspace%pw_grid%dvol
+      dh(:, :) = v_rspace%pw_grid%dh
+      lb(:) = v_rspace%pw_grid%bounds(1, :)
+      bo(:, :) = v_rspace%pw_grid%bounds_local
+
+      ! AO matrix with the sparsity of the overlap
+      mat_v%matrix => matrix_v
+      CALL dbcsr_create(matrix_v, template=matrix_s(1)%matrix, name='GC_TEST_AO v')
+      CALL cp_dbcsr_alloc_block_from_nbl(matrix_v, sab_orb)
+
+      n_ao = bs_env%n_ao
+      CALL cp_fm_create(fm_v, bs_env%fm_s_Gamma%matrix_struct)
+      IF (ALLOCATED(qc%fm_O_ao)) CALL cp_fm_release(qc%fm_O_ao)
+      ALLOCATE (qc%fm_O_ao(3))
+      DO i_v = 1, 3
+         CALL cp_fm_create(qc%fm_O_ao(i_v), bs_env%fm_s_Gamma%matrix_struct)
+      END DO
+      ! O^1 = S
+      CALL cp_fm_to_fm(bs_env%fm_s_Gamma, qc%fm_O_ao(1))
+
+      ! i_v = 1: v = 1 (self-check), 2: v = |z − z_s|, 3: v = (z − z_s)²
+      DO i_v = 1, 3
+         ! v(r) ΔV at the local grid points
+         DO k = bo(1, 3), bo(2, 3)
+            DO j = bo(1, 2), bo(2, 2)
+               DO i = bo(1, 1), bo(2, 1)
+                  dz = dh(i_normal, 1)*REAL(i - lb(1), dp) + dh(i_normal, 2)*REAL(j - lb(2), dp) + &
+                       dh(i_normal, 3)*REAL(k - lb(3), dp) - z_sheet
+                  IF (l_z > 0.0_dp) dz = dz - l_z*ANINT(dz/l_z)
+                  SELECT CASE (i_v)
+                  CASE (1)
+                     v_rspace%array(i, j, k) = dvol
+                  CASE (2)
+                     v_rspace%array(i, j, k) = ABS(dz)*dvol
+                  CASE DEFAULT
+                     v_rspace%array(i, j, k) = dz*dz*dvol
+                  END SELECT
+               END DO
+            END DO
+         END DO
+         ! O^v_λµ = Σ_r ϕ_λ(r) [v(r) ΔV] ϕ_µ(r)
+         CALL dbcsr_set(matrix_v, 0.0_dp)
+         CALL integrate_v_rspace(v_rspace=v_rspace, hmat=mat_v, qs_env=qs_env, calculate_forces=.FALSE.)
+         IF (i_v == 1) THEN
+            ! self-check: max |O^(v=1) − S|
+            CALL copy_dbcsr_to_fm(matrix_v, fm_v)
+            CALL cp_fm_scale_and_add(1.0_dp, fm_v, -1.0_dp, bs_env%fm_s_Gamma)
+            CALL cp_fm_maxabsval(fm_v, max_dev)
+            CALL cp_fm_maxabsval(bs_env%fm_s_Gamma, max_s)
+         ELSE
+            CALL copy_dbcsr_to_fm(matrix_v, qc%fm_O_ao(i_v))
+         END IF
+      END DO
+      CALL auxbas_pw_pool%give_back_pw(v_rspace)
+      CALL dbcsr_release(matrix_v)
+
+      ! plausibility: mean |z − z_s| and (z − z_s)² of the electrons, Tr(O^k D)/Tr(S D)
+      n_occ = bs_env%n_occ(1)
+      CALL cp_fm_create(fm_D, bs_env%fm_s_Gamma%matrix_struct)
+      CALL parallel_gemm('N', 'T', n_ao, n_ao, n_occ, 1.0_dp, bs_env%fm_mo_coeff_Gamma(1), &
+                         bs_env%fm_mo_coeff_Gamma(1), 0.0_dp, fm_D)
+      CALL cp_fm_trace(qc%fm_O_ao(1), fm_D, tr_s)
+      CALL cp_fm_trace(qc%fm_O_ao(2), fm_D, tr_m)
+      CALL cp_fm_trace(qc%fm_O_ao(3), fm_D, tr_q)
+      ! Mulliken populations q_nA = Σ_{µ∈A} (S C)_µn C_µn of the levels around the gap: the scheme
+      ! assigns pair charges Mulliken-like, q^{nm}_A = Σ_{µ∈A} (S C_n)_µ C_µm
+      CALL parallel_gemm('N', 'N', n_ao, n_ao, n_ao, 1.0_dp, bs_env%fm_s_Gamma, &
+                         bs_env%fm_mo_coeff_Gamma(1), 0.0_dp, fm_D)
+      BLOCK
+         INTEGER                                         :: i_atom, i_col, i_n, i_row, n_atom_ao, &
+                                                            ncol_loc, nrow_loc
+         INTEGER, ALLOCATABLE, DIMENSION(:)              :: atom_of_ao
+         INTEGER, DIMENSION(:), POINTER                  :: col_ind, row_ind
+         REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: q_pop
+
+         n_atom_ao = SIZE(bs_env%i_ao_start_from_atom)
+         ALLOCATE (atom_of_ao(n_ao), q_pop(n_atom_ao, n_ao))
+         DO i_atom = 1, n_atom_ao
+            atom_of_ao(bs_env%i_ao_start_from_atom(i_atom):bs_env%i_ao_end_from_atom(i_atom)) = i_atom
+         END DO
+         q_pop(:, :) = 0.0_dp
+         CALL cp_fm_get_info(fm_D, nrow_local=nrow_loc, ncol_local=ncol_loc, row_indices=row_ind, &
+                             col_indices=col_ind)
+         DO i_col = 1, ncol_loc
+            DO i_row = 1, nrow_loc
+               q_pop(atom_of_ao(row_ind(i_row)), col_ind(i_col)) = q_pop(atom_of_ao(row_ind(i_row)), &
+                  col_ind(i_col)) + fm_D%local_data(i_row, i_col)*bs_env%fm_mo_coeff_Gamma(1)%local_data(i_row, i_col)
+            END DO
+         END DO
+         CALL bs_env%para_env%sum(q_pop)
+         IF (bs_env%unit_nr > 0) THEN
+            DO i_n = MAX(1, n_occ - 11), MIN(n_ao, n_occ + 12)
+               WRITE (bs_env%unit_nr, '(T2,A,I5,A,F10.4,A,2F10.4,A,F10.4)') 'GC_TEST_AO Mulliken: n =', i_n, &
+                  '  e =', bs_env%eigenval_scf_Gamma(i_n, 1)*27.211386_dp, ' eV,  min/max q_A =', &
+                  MINVAL(q_pop(:, i_n)), MAXVAL(q_pop(:, i_n)), ',  sum =', SUM(q_pop(:, i_n))
+            END DO
+         END IF
+         DEALLOCATE (atom_of_ao, q_pop)
+      END BLOCK
+      ! size of the full-space propagator Σ_m C_µm C_νm (= S⁻¹ without canonical orthogonalization)
+      BLOCK
+         REAL(KIND=dp)                                   :: max_p, tr_p
+
+         CALL parallel_gemm('N', 'T', n_ao, n_ao, MIN(n_ao, bs_env%n_mo_retained), 1.0_dp, &
+                            bs_env%fm_mo_coeff_Gamma(1), bs_env%fm_mo_coeff_Gamma(1), 0.0_dp, fm_D)
+         CALL cp_fm_maxabsval(fm_D, max_p)
+         CALL cp_fm_trace(qc%fm_O_ao(1), fm_D, tr_p)
+         IF (bs_env%unit_nr > 0) WRITE (bs_env%unit_nr, '(T2,A,ES12.4,A,F10.3,A,2I6)') &
+            'GC_TEST_AO check: max|Σ_m C_µm C_νm| =', max_p, ',  Tr(S Σ_m C_m C_mᵀ) =', tr_p, &
+            ',  n_mo_retained, n_ao =', bs_env%n_mo_retained, n_ao
+      END BLOCK
+      CALL cp_fm_release(fm_D)
+      CALL cp_fm_release(fm_v)
+
+      qc%ao_head = .TRUE.
+
+      IF (bs_env%unit_nr > 0) THEN
+         WRITE (bs_env%unit_nr, '(T2,A,ES12.4,A,ES12.4)') 'GC_TEST_AO check: max|O^(v=1) - S| =', &
+            max_dev, ',  max|S| =', max_s
+         WRITE (bs_env%unit_nr, '(T2,A,F12.6,A,F12.6,A,F12.4)') &
+            'GC_TEST_AO check: Tr(O^2 D)/Tr(S D) =', tr_m/tr_s, ' bohr,  Tr(O^3 D)/Tr(S D) =', &
+            tr_q/tr_s, ' bohr^2,  Tr(S D) =', tr_s
+         WRITE (bs_env%unit_nr, '(T2,A,I3,A,F10.4,A,F10.4,A,F8.1,A)') &
+            'GC_TEST_AO: AO moment matrices on the grid, normal', i_normal, ', z_s =', z_sheet, &
+            ' bohr, l_z =', l_z, ' bohr, time', m_walltime() - start_time, ' s'
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE q0_corr_ao_moment_matrices
+
+! **************************************************************************************************
+!> \brief TEMPORARY DIAGNOSTIC (GC_TEST_AO): slab head of the Γ-point correction applied to one
+!>        Σ^c(±i|τ_i|) in the AO basis. The charge and out-of-plane moments of the pair densities are
+!>        the exact AO integrals O^k of q0_corr_ao_moment_matrices (O^k symmetric), and
+!>        K_i = qc%K_aa_ao(:, :, i) is the atom-pair kernel of q0_corr_add_folded_to_W
+!>        (ΔW = E_a K_i E_aᵀ in the RI scheme). The kernel is attached to the OUTER AO indices λ, σ
+!>        (default), where Y^{kl} = O^k G^x O^l is bounded (the pair density of ϕ_λ with an orbital
+!>        sits at the atom A(λ)):
+!>
+!>          ΔS^x_λσ(i) = Σ_{k,l} K_i[(A(λ),k),(A(σ),l)] [O^k G^x(i|τ_i|) O^l]_λσ .            (1)
+!>
+!>        GC_TEST_AO=INNER (qc%ao_head_inner) keeps the old variant with K_i on the indices µ, ν
+!>        contracted with G, ΔS^x_λσ = Σ_{k,l} [O^k (G^x ∘ K_i^{kl}) O^l]_λσ,
+!>        [G^x ∘ K_i^{kl}]_µν = G^x_µν K_i[(A(µ),k),(A(ν),l)].
+!>        ΔS is symmetrized, ΔS ← ½ (ΔS + ΔSᵀ), and fm_Sigma += sgn ΔS: Σ^c_neg −= ΔS^occ (sgn = −1),
+!>        Σ^c_pos += ΔS^vir (sgn = +1), as S^occ/vir in compute_Sigma_c. K_i is non-zero only for
+!>        (k,l) = (1,1), (1,2), (2,1), (2,2), (1,3), (3,1).
+!> \param bs_env band-structure environment (qc%fm_O_ao, qc%K_aa_ao, AO ranges of the atoms)
+!> \param i_t output i of the correction (time point τ_i)
+!> \param fm_G G^occ or G^vir at i|τ_i| (layout of fm_s_Gamma)
+!> \param sgn −1 for G^occ (negative time), +1 for G^vir (positive time)
+!> \param fm_Sigma Σ^c(∓i|τ_i|) in the layout of fm_s_Gamma, updated in place
+! **************************************************************************************************
+   SUBROUTINE q0_corr_ao_head_sigma(bs_env, i_t, fm_G, sgn, fm_Sigma)
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      INTEGER, INTENT(IN)                                :: i_t
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_G
+      REAL(KIND=dp), INTENT(IN)                          :: sgn
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_Sigma
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'q0_corr_ao_head_sigma'
+      ! (k, l) blocks of K_i that head_element of q0_corr_add_folded_to_W fills
+      INTEGER, DIMENSION(2, 6), PARAMETER :: kl_nonzero = RESHAPE([1, 1, 1, 2, 1, 3, 2, 1, 2, 2, 3, 1], [2, 6])
+
+      INTEGER                                            :: handle, i_atom, i_col, i_kl, i_row, I_glob, &
+                                                            J_glob, k, l, n_ao, ncol_local, nrow_local
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_ao
+      INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
+      TYPE(cp_fm_type)                                   :: fm_dS, fm_GK, fm_X
+      TYPE(q0_corr_type), POINTER                        :: qc
+
+      CALL timeset(routineN, handle)
+
+      qc => bs_env%q0_corr
+      CPASSERT(ALLOCATED(qc%K_aa_ao))
+      CPASSERT(ALLOCATED(qc%fm_O_ao))
+      CPASSERT(i_t <= SIZE(qc%K_aa_ao, 3))
+      n_ao = bs_env%n_ao
+
+      ! atom A(µ) of every AO
+      ALLOCATE (atom_of_ao(n_ao))
+      DO i_atom = 1, SIZE(bs_env%i_ao_start_from_atom)
+         atom_of_ao(bs_env%i_ao_start_from_atom(i_atom):bs_env%i_ao_end_from_atom(i_atom)) = i_atom
+      END DO
+      CPASSERT(3*MAXVAL(atom_of_ao) == SIZE(qc%K_aa_ao, 1))
+
+      CALL cp_fm_get_info(fm_G, nrow_local=nrow_local, ncol_local=ncol_local, &
+                          row_indices=row_indices, col_indices=col_indices)
+      CALL cp_fm_create(fm_GK, fm_G%matrix_struct)
+      CALL cp_fm_create(fm_X, fm_G%matrix_struct)
+      CALL cp_fm_create(fm_dS, fm_G%matrix_struct, set_zero=.TRUE.)
+
+      IF (qc%ao_head_inner) THEN
+         ! TEMPORARY DIAGNOSTIC (GC_TEST_AO=INNER): ΔS = Σ_k O^k X_k, X_k = Σ_l (G ∘ K^{kl}) O^l
+         DO k = 1, 3
+            CALL cp_fm_set_all(fm_X, 0.0_dp)
+            DO i_kl = 1, SIZE(kl_nonzero, 2)
+               IF (kl_nonzero(1, i_kl) /= k) CYCLE
+               l = kl_nonzero(2, i_kl)
+               ! [G ∘ K^{kl}]_µν = G_µν K_i[(A(µ),k),(A(ν),l)], index (A,k) = 3(A−1) + k
+               DO i_col = 1, ncol_local
+                  J_glob = 3*(atom_of_ao(col_indices(i_col)) - 1) + l
+                  DO i_row = 1, nrow_local
+                     I_glob = 3*(atom_of_ao(row_indices(i_row)) - 1) + k
+                     fm_GK%local_data(i_row, i_col) = fm_G%local_data(i_row, i_col)*qc%K_aa_ao(I_glob, J_glob, i_t)
+                  END DO
+               END DO
+               CALL parallel_gemm('N', 'N', n_ao, n_ao, n_ao, 1.0_dp, fm_GK, qc%fm_O_ao(l), 1.0_dp, fm_X)
+            END DO
+            ! ΔS += O^k X_k
+            CALL parallel_gemm('N', 'N', n_ao, n_ao, n_ao, 1.0_dp, qc%fm_O_ao(k), fm_X, 1.0_dp, fm_dS)
+         END DO
+      ELSE
+         ! (1): ΔS_λσ = Σ_{k,l} K_i[(A(λ),k),(A(σ),l)] Y^{kl}_λσ, Y^{kl} = (O^k G) O^l
+         DO k = 1, 3
+            ! fm_GK = O^k G
+            CALL parallel_gemm('N', 'N', n_ao, n_ao, n_ao, 1.0_dp, qc%fm_O_ao(k), fm_G, 0.0_dp, fm_GK)
+            DO i_kl = 1, SIZE(kl_nonzero, 2)
+               IF (kl_nonzero(1, i_kl) /= k) CYCLE
+               l = kl_nonzero(2, i_kl)
+               ! fm_X = Y^{kl} = O^k G O^l
+               CALL parallel_gemm('N', 'N', n_ao, n_ao, n_ao, 1.0_dp, fm_GK, qc%fm_O_ao(l), 0.0_dp, fm_X)
+               ! ΔS_λσ += K_i[(A(λ),k),(A(σ),l)] Y^{kl}_λσ, index (A,k) = 3(A−1) + k
+               DO i_col = 1, ncol_local
+                  J_glob = 3*(atom_of_ao(col_indices(i_col)) - 1) + l
+                  DO i_row = 1, nrow_local
+                     I_glob = 3*(atom_of_ao(row_indices(i_row)) - 1) + k
+                     fm_dS%local_data(i_row, i_col) = fm_dS%local_data(i_row, i_col) + &
+                                                      qc%K_aa_ao(I_glob, J_glob, i_t)*fm_X%local_data(i_row, i_col)
+                  END DO
+               END DO
+            END DO
+         END DO
+      END IF
+
+      ! fm_Sigma += sgn ½ (ΔS + ΔSᵀ)
+      CALL cp_fm_transpose(fm_dS, fm_GK)
+      CALL cp_fm_scale_and_add(1.0_dp, fm_Sigma, 0.5_dp*sgn, fm_dS)
+      CALL cp_fm_scale_and_add(1.0_dp, fm_Sigma, 0.5_dp*sgn, fm_GK)
+
+      CALL cp_fm_release(fm_GK)
+      CALL cp_fm_release(fm_X)
+      CALL cp_fm_release(fm_dS)
+      DEALLOCATE (atom_of_ao)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE q0_corr_ao_head_sigma
 END MODULE gw_gamma_q0_corr

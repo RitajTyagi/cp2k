@@ -23,7 +23,8 @@ MODULE gw_ri_rs_chi_sigma_kernels
    USE cp_fm_types,                     ONLY: cp_fm_create,&
                                               cp_fm_release,&
                                               cp_fm_type
-   USE gw_gamma_q0_corr,                ONLY: q0_corr_add_mo_diag_to_ao
+   USE gw_gamma_q0_corr,                ONLY: q0_corr_add_mo_diag_to_ao,&
+                                              q0_corr_ao_head_sigma
    USE gw_utils,                        ONLY: G_occ_vir
    USE kinds,                           ONLY: dp
    USE machine,                         ONLY: m_flush,&
@@ -306,7 +307,8 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: pan_first, pan_last
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: blk_aux, dist_row_aux
       LOGICAL                                            :: release_w
-      REAL(KIND=dp)                                      :: cutoff, t1, tau
+      REAL(KIND=dp)                                      :: cutoff, t1, t_ao, tau
+      TYPE(cp_fm_type)                                   :: fm_G_ao
       TYPE(cp_fm_type), DIMENSION(2)                     :: fm_Sigma_pair
       TYPE(dbcsr_distribution_type)                      :: dist_aux_aux
       TYPE(dbcsr_type)                                   :: matrix_Sigma_tau(2), matrix_W_aux
@@ -332,6 +334,7 @@ CONTAINS
       IF (.NOT. PRESENT(mo_diag)) THEN
          ALLOCATE (fm_Sigma_c_Gamma_time(bs_env%num_time_freq_points, 2, bs_env%n_spin))
       END IF
+      t_ao = 0.0_dp
 
       ! =========================================================================
       ! 2. IMAGINARY TIME LOOP
@@ -370,6 +373,26 @@ CONTAINS
                                         fm_Sigma_c_Gamma_time(i_t, 3 - i_sector, ispin))
                END IF
             END DO
+
+            ! TEMPORARY DIAGNOSTIC (GC_TEST_AO): slab head in the AO basis with exact pair charges
+            ! (q0_corr_ao_head_sigma), i_sector 1: Σ^c_neg −= ΔS^occ, 2: Σ^c_pos += ΔS^vir
+            IF (bs_env%q0_corr%ao_head) THEN
+               t_ao = t_ao - m_walltime()
+               CALL cp_fm_create(fm_G_ao, bs_env%fm_s_Gamma%matrix_struct)
+               DO i_sector = 1, 2
+                  ! G^occ/vir_µν(i|τ|) as in sigma_occ_vir_on_grid (build_G_ao)
+                  CALL G_occ_vir(bs_env, tau, fm_G_ao, ispin, occ=(i_sector == 1), vir=(i_sector == 2))
+                  IF (PRESENT(mo_diag)) THEN
+                     CALL q0_corr_ao_head_sigma(bs_env, i_t, fm_G_ao, REAL(2*i_sector - 3, dp), &
+                                                fm_Sigma_pair(3 - i_sector))
+                  ELSE
+                     CALL q0_corr_ao_head_sigma(bs_env, i_t, fm_G_ao, REAL(2*i_sector - 3, dp), &
+                                                fm_Sigma_c_Gamma_time(i_t, 3 - i_sector, ispin))
+                  END IF
+               END DO
+               CALL cp_fm_release(fm_G_ao)
+               t_ao = t_ao + m_walltime()
+            END IF
 
             ! Report the first-time outputs before releasing the current DBCSR pair.
             IF (i_t == 1) THEN
@@ -410,6 +433,12 @@ CONTAINS
 
       ! The DBCSR topology is local to this contraction.
       CALL release_dbcsr_distribution_and_matrices(dist=dist_aux_aux, mapped_dist=dist_row_aux)
+
+      ! TEMPORARY DIAGNOSTIC (GC_TEST_AO)
+      IF (bs_env%q0_corr%ao_head .AND. bs_env%unit_nr > 0) THEN
+         WRITE (bs_env%unit_nr, '(T2,A,F9.2,A,F9.3,A)') 'GC_TEST_AO: AO head of Σ^c, total', t_ao, &
+            ' s, per time point and spin', t_ao/REAL(bs_env%num_time_freq_points*bs_env%n_spin, dp), ' s'
+      END IF
 
       CALL timestop(handle)
 

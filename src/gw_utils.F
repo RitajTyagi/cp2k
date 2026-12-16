@@ -67,7 +67,8 @@ MODULE gw_utils
         dbt_clear, dbt_create, dbt_destroy, dbt_filter, dbt_iterator_blocks_left, &
         dbt_iterator_next_block, dbt_iterator_start, dbt_iterator_stop, dbt_iterator_type, &
         dbt_mp_environ_pgrid, dbt_pgrid_create, dbt_pgrid_destroy, dbt_pgrid_type, dbt_type
-   USE gw_gamma_q0_corr,                ONLY: q0_corr_commutator_matrices
+   USE gw_gamma_q0_corr,                ONLY: q0_corr_ao_moment_matrices,&
+                                              q0_corr_commutator_matrices
    USE gw_gamma_q0_corr_types,          ONLY: q0_corr_type
    USE gw_ri_rs_Gamma_q0_corr_kernels,  ONLY: q0_corr_slab_axes
    USE gw_ri_rs_kp_q0_corr,             ONLY: prepare_ri_rs_gamma_correction
@@ -317,6 +318,9 @@ CONTAINS
             CALL dbcsr_deallocate_matrix_set(bs_env%q0_corr%mat_commutator)
          END IF
          CALL q0_corr_commutator_matrices(qs_env, bs_env%q0_corr%mat_commutator)
+         ! TEMPORARY DIAGNOSTIC (GC_TEST_AO): AO matrices S, ⟨λ||z − z_s||µ⟩, ⟨λ|(z − z_s)²|µ⟩ of a slab
+         ! on the SCF grid, which is released below (no-op unless GC_TEST_AO is set)
+         CALL q0_corr_ao_moment_matrices(qs_env, bs_env)
       END IF
 
       ! Free memory in qs_env. SCF real-space grids, task  lists, neighbor
