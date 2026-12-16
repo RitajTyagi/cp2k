@@ -193,8 +193,9 @@ MODULE gw_utils
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'gw_utils'
 
-   ! ε_c of the smooth inverse M⁺_c of the RI metric in the Γ-point correction of W (gamma_point_W)
-   REAL(KIND=dp), PARAMETER, PRIVATE :: regularization_ri_q0_correction = 1.0E-4_dp
+   ! relative eigenvalue cut x_c of the RI metric in the Γ-point correction of W (gamma_point_W):
+   ! the correction leaves out the eigenvectors of M with λ < x_c λ_max
+   REAL(KIND=dp), PARAMETER, PRIVATE :: metric_cut_q0_correction = 1.0E-4_dp
 
    ! grid points per order of magnitude of the energy range: numerically stable weights of the
    ! minimax Fourier integration
@@ -1964,8 +1965,9 @@ CONTAINS
 !>        ε = REGULARIZATION_RI > 0, M^-1 is the smooth regularized inverse of the RI metric,
 !>        M⁺ = U diag(f(λ_i)) Uᵀ, f(λ) = λ/(λ² + μ²), μ = ε Tr(M)/n, used for M^-1 everywhere,
 !>        with no diagonal shift; it damps near-linear dependences of the RI basis. For a periodic
-!>        cell and ε_c = regularization_ri_q0_correction > ε, the Γ-point correction gets its
-!>        own inverse M⁺_c with ε_c, kept in bs_env%q0_corr.
+!>        cell the Γ-point correction uses M⁺_c = M⁺ without the eigenvectors with
+!>        λ_i < x_c λ_max, x_c = metric_cut_q0_correction, kept in bs_env%q0_corr if such
+!>        eigenvectors exist.
 !> \param qs_env ...
 !> \param bs_env ...
 ! **************************************************************************************************
@@ -1975,7 +1977,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_Minv_Gamma'
 
-      INTEGER                                            :: handle
+      INTEGER                                            :: handle, n_removed_corr
       LOGICAL                                            :: smooth_inverse
       REAL(KIND=dp)                                      :: eigenvalue_threshold, &
                                                             metric_regularization
@@ -2005,9 +2007,11 @@ CONTAINS
             ! Γ-point W and molecular RI-RS: M^+(0) of the bare metric, also used for M^-1(0) inside ε
             ! (compute_coulomb_factor_Gamma)
             qc => bs_env%q0_corr
-            IF (bs_env%do_periodic .AND. bs_env%regularization_RI < regularization_ri_q0_correction) THEN
+            n_removed_corr = 0
+            IF (bs_env%do_periodic) THEN
                CALL fm_regularized_metric_inverse(fm_M(1, 1), bs_env%regularization_RI, &
-                                                  regularization_ri_q0_correction, qc%fm_Minv_corr)
+                                                  metric_cut_q0_correction, qc%fm_Minv_corr, &
+                                                  n_removed_corr)
             ELSE
                CALL fm_regularized_metric_inverse(fm_M(1, 1), bs_env%regularization_RI)
             END IF
@@ -2015,10 +2019,13 @@ CONTAINS
                WRITE (bs_env%unit_nr, '(A)') ' '
                WRITE (bs_env%unit_nr, '(T2,A,T71,ES10.2)') &
                   'RI metric: ε of the smooth regularized inverse', bs_env%regularization_RI
-               IF (ASSOCIATED(qc%fm_Minv_corr%matrix_struct)) THEN
+               IF (bs_env%do_periodic) THEN
                   WRITE (bs_env%unit_nr, '(T2,A,T72,ES10.2)') &
-                     'RI metric: ε of the smooth regularized inverse of the Γ-point correction', &
-                     regularization_ri_q0_correction
+                     'RI metric: relative eigenvalue cut of the Γ-point correction', &
+                     metric_cut_q0_correction
+                  WRITE (bs_env%unit_nr, '(T2,A,T72,I10)') &
+                     'RI metric: auxiliary functions not used by the Γ-point correction', &
+                     n_removed_corr
                END IF
             END IF
          ELSE

@@ -16,9 +16,9 @@
 !>          Π_PQ  = δ_PQ − c_P c_Q / Σ_S |c_S|²                      neutral projector
 !>          V_b   = Π V(0) Π                                          neutral body
 !>          M⁺    = Σ_i u_i u_iᵀ λ_i/(λ_i² + μ²),   μ = ε Tr(M)/n     smooth inverse of the RI metric
-!>          M⁺_c  = the same with ε_c = max(ε, 1.0E-4) (compute_Minv_Gamma)
+!>          M⁺_c  = the same sum over λ_i ≥ x_c λ_max,   x_c = 1.0E-4     (compute_Minv_Gamma)
 !>
-!>        V(0) is the Ewald sum without its G = 0 term, (u_i, m_i) the eigenpairs of the RI metric,
+!>        V(0) is the Ewald sum without its G = 0 term, (u_i, λ_i) the eigenpairs of the RI metric,
 !>        ε = REGULARIZATION_RI; M⁺_c is used by the correction. 2D: charge mode φ_0 = 1/√A,
 !>        v(q) = 2π/q; ΔW is added to the folded W, M⁺ W M⁺.
 !>        3D: φ_0 = 1/√Ω, v(q) = 4π/q², Π = 1; the sphere-tail term is added to W, head and wings to

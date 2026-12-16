@@ -72,8 +72,9 @@ MODULE gw_gamma_q0_corr_types
       LOGICAL                                          :: tail_3d = .TRUE.
       REAL(KIND=dp), ALLOCATABLE                       :: tail_factor(:)
       TYPE(cp_fm_type)                                 :: fm_K_tail = cp_fm_type()
-      ! M⁺_c, smooth inverse of the RI metric with ε_c = 1.0E-4 (compute_Minv_Gamma); only created if larger
-      ! than REGULARIZATION_RI, otherwise the correction uses M⁺ = fm_Minv_Gamma
+      ! M⁺_c = M⁺ without the eigenvectors of the RI metric with λ < 1.0E-4 λ_max
+      ! (compute_Minv_Gamma); only created if such eigenvectors exist, otherwise the correction
+      ! uses M⁺ = fm_Minv_Gamma
       TYPE(cp_fm_type)                                 :: fm_Minv_corr = cp_fm_type()
       REAL(KIND=dp), ALLOCATABLE                       :: eigenval_dipole(:, :)
       REAL(KIND=dp), ALLOCATABLE                       :: head_gamma(:)

@@ -10,7 +10,7 @@
 !>        tensor-based Γ-only GW share: set-up and frequency set of the correction, the maps of
 !>        the auxiliary charge c_P (V(0), F_density, G_extern) and the 3D sphere-tail operator,
 !>        AO commutators [H, r^α] and transition dipoles, MO exponentials and dipole products of
-!>        the head and wings, products with the smooth inverse M⁺_c of the RI metric, the fold of
+!>        the head and wings, products with the inverse M⁺_c of the RI metric, the fold of
 !>        ΔW into W_f = M⁺ W M⁺ (1D, 2D) or of the sphere-tail term (3D), and the transform of
 !>        MO-diagonal Σ^c shifts to the AO basis. Physics and notation: gw_ri_rs_Gamma_q0_corr.
 ! **************************************************************************************************
@@ -935,7 +935,8 @@ CONTAINS
 !>                                   − (c_P (K_w,α + K^rem_w,α,A) − m_P K_w1,α) T_Qα ] ,
 !>
 !>        written as ΔW = E K Eᵀ with per-atom coefficient columns E = [E_a | E_T(iω)] and folded as
-!>        M⁺_c ΔW M⁺_c = F K Fᵀ, F = M⁺_c E, M⁺_c the smooth inverse with ε_c.
+!>        M⁺_c ΔW M⁺_c = F K Fᵀ, F = M⁺_c E, M⁺_c the inverse of the RI metric of the correction
+!>        (compute_Minv_Gamma).
 !>        1D: q0_corr_add_folded_to_W_wire.
 !> \param bs_env band-structure environment; uses and releases the correction data of qc
 !> \param qs_env QS environment, for the atom positions and the z moments of the RI_AUX basis
