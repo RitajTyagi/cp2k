@@ -351,16 +351,114 @@ CONTAINS
       IF (PRESENT(relative_cut_corr)) THEN
          CPASSERT(PRESENT(matrix_corr))
          CPASSERT(PRESENT(n_removed_corr))
-         ! M⁺_c = (U diag(f_c)) Uᵀ, f_c(λ_i) = f(λ_i) for λ_i ≥ x_c λ_max, 0 otherwise
-         eigval_cut = relative_cut_corr*MAXVAL(eigval)
-         n_removed_corr = COUNT(eigval < eigval_cut)
-         IF (n_removed_corr > 0) THEN
-            WHERE (eigval < eigval_cut) f(:) = 0.0_dp
-            CALL cp_fm_create(matrix_corr, matrix%matrix_struct)
-            CALL cp_fm_to_fm(fm_U, fm_U_scaled)
-            CALL cp_fm_column_scale(fm_U_scaled, f)
-            CALL parallel_gemm("N", "T", n, n, n, 1.0_dp, fm_U_scaled, fm_U, 0.0_dp, matrix_corr)
-         END IF
+         ! TEMPORARY DIAGNOSTIC (never commit): filter shapes of M⁺_c selected by GC_TEST_* env vars
+         BLOCK
+            CHARACTER(LEN=64)                               :: gc_filter, gc_ref, gc_val
+            INTEGER                                         :: gc_i, gc_p, gc_stat, gc_unit
+            REAL(KIND=dp)                                   :: gc_lc, gc_level, gc_lref, gc_r
+            REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: gc_g
+
+            ! TEMPORARY DIAGNOSTIC: eigenvalue dump
+            CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_DUMP", gc_val, STATUS=gc_stat)
+            IF (gc_stat == 0) THEN
+               IF (matrix%matrix_struct%para_env%is_source()) THEN
+                  OPEN (NEWUNIT=gc_unit, FILE="metric_eigenvalues.dat", STATUS='REPLACE', ACTION='WRITE')
+                  WRITE (gc_unit, '(A,I8,3ES24.15)') "# n lambda_min lambda_max lambda_mean ", n, &
+                     MINVAL(eigval), MAXVAL(eigval), SUM(eigval)/REAL(n, dp)
+                  DO gc_i = 1, n
+                     WRITE (gc_unit, '(ES24.15)') eigval(gc_i)
+                  END DO
+                  CLOSE (gc_unit)
+               END IF
+            END IF
+
+            CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_FILTER", gc_filter, STATUS=gc_stat)
+            IF (gc_stat == 0) THEN
+               ! TEMPORARY DIAGNOSTIC: M⁺_c = U diag(f_i g_i) Uᵀ
+               gc_filter = ADJUSTL(gc_filter)
+               gc_level = 1.0E-4_dp
+               CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_LEVEL", gc_val, STATUS=gc_stat)
+               IF (gc_stat == 0) READ (gc_val, *) gc_level
+               gc_ref = "MAX"
+               CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_REF", gc_val, STATUS=gc_stat)
+               IF (gc_stat == 0) gc_ref = ADJUSTL(gc_val)
+               gc_p = 4
+               CALL GET_ENVIRONMENT_VARIABLE("GC_TEST_POWER", gc_val, STATUS=gc_stat)
+               IF (gc_stat == 0) READ (gc_val, *) gc_p
+               IF (gc_p < 1) CPABORT("GC_TEST_POWER must be >= 1")
+
+               SELECT CASE (TRIM(gc_ref))
+               CASE ("MAX")
+                  gc_lref = MAXVAL(eigval)
+               CASE ("MEAN")
+                  gc_lref = SUM(eigval)/REAL(n, dp)
+               CASE DEFAULT
+                  CPABORT("GC_TEST_REF must be MAX or MEAN")
+               END SELECT
+               ! λ_c = x λ_ref
+               gc_lc = gc_level*gc_lref
+
+               ALLOCATE (gc_g(n))
+               SELECT CASE (TRIM(gc_filter))
+               CASE ("NONE")
+                  ! g_i = 1
+                  gc_g(:) = 1.0_dp
+               CASE ("HARD")
+                  ! g_i = θ(λ_i - λ_c)
+                  WHERE (eigval >= gc_lc)
+                     gc_g(:) = 1.0_dp
+                  ELSEWHERE
+                     gc_g(:) = 0.0_dp
+                  END WHERE
+               CASE ("POWER")
+                  ! g_i = 1/(1 + (λ_c/λ_i)^(2p)) for λ_i > 0, 0 otherwise
+                  DO gc_i = 1, n
+                     IF (eigval(gc_i) <= 0.0_dp) THEN
+                        gc_g(gc_i) = 0.0_dp
+                     ELSE IF (gc_lc == 0.0_dp) THEN
+                        gc_g(gc_i) = 1.0_dp
+                     ELSE
+                        gc_r = gc_lc/eigval(gc_i)
+                        IF (REAL(2*gc_p, dp)*LOG10(ABS(gc_r)) > 300.0_dp) THEN
+                           gc_g(gc_i) = 0.0_dp
+                        ELSE
+                           gc_g(gc_i) = 1.0_dp/(1.0_dp + gc_r**(2*gc_p))
+                        END IF
+                     END IF
+                  END DO
+               CASE DEFAULT
+                  CPABORT("GC_TEST_FILTER must be NONE, HARD or POWER")
+               END SELECT
+
+               n_removed_corr = COUNT(gc_g < 0.5_dp)
+               IF (matrix%matrix_struct%para_env%is_source()) THEN
+                  WRITE (*, '(1X,"GC_TEST filter=",A," ref=",A," p=",I3," level=",ES11.4," lambda_c=",ES11.4,' &
+                         //'" n=",I6," lambda_min=",ES11.4," lambda_max=",ES11.4," mean=",ES11.4,' &
+                         //'" n_below=",I6," sum(1-g)=",F10.3)') &
+                     TRIM(gc_filter), TRIM(gc_ref), gc_p, gc_level, gc_lc, n, MINVAL(eigval), MAXVAL(eigval), &
+                     SUM(eigval)/REAL(n, dp), COUNT(eigval < gc_lc), SUM(1.0_dp - gc_g)
+               END IF
+
+               f(:) = f(:)*gc_g(:)
+               DEALLOCATE (gc_g)
+               CALL cp_fm_create(matrix_corr, matrix%matrix_struct)
+               CALL cp_fm_to_fm(fm_U, fm_U_scaled)
+               CALL cp_fm_column_scale(fm_U_scaled, f)
+               CALL parallel_gemm("N", "T", n, n, n, 1.0_dp, fm_U_scaled, fm_U, 0.0_dp, matrix_corr)
+            ELSE
+               ! production path (unchanged)
+               ! M⁺_c = (U diag(f_c)) Uᵀ, f_c(λ_i) = f(λ_i) for λ_i ≥ x_c λ_max, 0 otherwise
+               eigval_cut = relative_cut_corr*MAXVAL(eigval)
+               n_removed_corr = COUNT(eigval < eigval_cut)
+               IF (n_removed_corr > 0) THEN
+                  WHERE (eigval < eigval_cut) f(:) = 0.0_dp
+                  CALL cp_fm_create(matrix_corr, matrix%matrix_struct)
+                  CALL cp_fm_to_fm(fm_U, fm_U_scaled)
+                  CALL cp_fm_column_scale(fm_U_scaled, f)
+                  CALL parallel_gemm("N", "T", n, n, n, 1.0_dp, fm_U_scaled, fm_U, 0.0_dp, matrix_corr)
+               END IF
+            END IF
+         END BLOCK
       END IF
 
       CALL cp_fm_release(fm_U)
