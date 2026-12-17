@@ -47,7 +47,7 @@
 ]
 
 "09_RIRS_G0W0_PBE_Gamma_H2O.inp"       = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 22.529}]
-"10_RIRS_G0W0_PBE_2D_Gamma_H2_GPW.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.029}]
+"10_RIRS_G0W0_PBE_2D_Gamma_H2_GPW.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.219}]
 "11_RIRS_EVGW0_PBE_Gamma_H2O.inp"      = [{matcher = "E_evGW0_direct_gap", tol = 1e-03, ref = 22.920}]
 "12_RIRS_G0W0_PBE_Gamma_CH4.inp"       = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 34.045}]
 
@@ -96,9 +96,21 @@
 
 # Slab in the yz plane (PERIODIC YZ): 10_RIRS_G0W0_PBE_2D_Gamma_H2_GPW.inp with the Cartesian axes and cell
 # vectors cyclically permuted, (x, y, z) -> (z, x, y); same physical system, same gap.
-"20_RIRS_G0W0_PBE_2D_Gamma_H2_GPW_YZ.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.029}]
+"20_RIRS_G0W0_PBE_2D_Gamma_H2_GPW_YZ.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.219}]
 
 # Ne with FREQ_MAX_FIT 1 eV: only one imaginary frequency lies below FREQ_MAX_FIT; the analytic continuation
 # then uses the two lowest frequencies.
 "21_RIRS_G0W0_PBE_Ne_one_fit_frequency.inp" = [{matcher = "E_molecule_G0W0_gap", tol = 1e-03, ref = 28.404}]
+
+# GAPW slab: 10_RIRS_G0W0_PBE_2D_Gamma_H2_GPW.inp with METHOD GAPW; the Gamma-point correction of a GAPW slab is
+# folded into W in the RI basis (head, zone remainder and wings).
+"22_RIRS_G0W0_PBE_2D_Gamma_H2_GAPW.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.019}]
+
+# evGW0 with UKS on a GPW slab: the head of the Gamma-point correction enters Sigma^c in the AO basis in every
+# evGW0 cycle and for both spin channels.
+"23_RIRS_EVGW0_PBE_2D_Gamma_H2_UKS.inp" = [{matcher = "E_evGW0_direct_gap", tol = 1e-03, ref = 19.278}]
+
+# H2 bilayer that straddles the boundary of the cell along the non-periodic axis (layers at z = -2.8 and 0.2 A):
+# minimum image along the normal; the same gap as the bilayer placed inside the cell.
+"24_RIRS_G0W0_PBE_2D_Gamma_H2_bilayer_boundary.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 18.617}]
 #EOF

@@ -179,7 +179,8 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Screened interaction of the Γ-point GW on the imaginary-time grid, folded with the inverse
 !>        RI metric, W_f(iτ_i) = M⁻¹ W^c(iτ_i) M⁻¹, in real arithmetic:
-!>          periodic cell: the single point k = 0 (compute_W_MIC_Gamma_real) + Γ-point correction,
+!>          periodic cell: the single point k = 0 (compute_W_MIC_Gamma_real) + Γ-point correction
+!>                         (none for a GPW slab, whose head enters Σ^c in the AO basis),
 !>          molecule:      compute_W_molecule, shared by the tensor and the RI-RS GW.
 !>        Then the W(iτ_i) restart files and W_f(iω = 0) = Σ_i w⁰_i W_f(iτ_i) for RT-BSE (restart
 !>        file W_freq_rtp) and PROPERTIES%BSE (keep_W_freq_zero).
@@ -221,7 +222,8 @@ CONTAINS
          !       wires, slabs: W_f(iτ) += M⁺_c ΔW(iτ) M⁺_c = F K(iτ) Fᵀ,  F = M⁺_c E  (head and wings)
          !       bulk:  W_f(iτ) += [Σ_k T^(ω→τ)(1/ε_0(iω_k) − 1)] M⁺ K M⁺  (sphere-tail term;
          !              head and wings go to Σ^c, q0_corr_sigma_shifts)
-         IF (bs_env%q0_corr%enabled) THEN
+         !     GPW slabs: nothing, the head enters Σ^c in the AO basis (q0_corr_ao_head_sigma)
+         IF (bs_env%q0_corr%enabled .AND. .NOT. bs_env%q0_corr%ao_head) THEN
             CALL q0_corr_add_folded_to_W(bs_env, qs_env, fm_W_time)
          END IF
 
@@ -237,15 +239,22 @@ CONTAINS
             'Computed W(iτ),', ' Execution time', m_walltime() - t1, ' s'
       END IF
 
-      ! 3. Restart files W_f(iτ_i), including the Γ-point correction, when the print key asks for
-      !    them; not for the molecular RI-RS GW, which never reads them back
+      ! 3. Restart files W_f(iτ_i), including the Γ-point correction of W (not the AO head of a
+      !    GPW slab), when the print key asks for them; not for the molecular RI-RS GW, which never
+      !    reads them back
       IF (bs_env%gw_implementation /= ri_rs_non_periodic) THEN
          DO i_t = 1, bs_env%num_time_freq_points
             CALL fm_write(fm_W_time(i_t), i_t, W_time_name, qs_env)
          END DO
       END IF
 
-      ! 4. W_f(iω = 0) = Σ_i w⁰_i W_f(iτ_i) for the post-GW consumers; the file is the RT-BSE restart's
+      ! 4. W_f(iω = 0) = Σ_i w⁰_i W_f(iτ_i) for the post-GW consumers; the file is the RT-BSE restart's.
+      !    RT-BSE and PROPERTIES%BSE refuse periodic cells; a slab with the AO head would give them
+      !    a W(0) without its 2D correction
+      IF (bs_env%rtp_method == rtp_method_bse .OR. bs_env%rtp_method == rtp_method_bse_linearized .OR. &
+          bs_env%keep_W_freq_zero) THEN
+         CPASSERT(.NOT. bs_env%q0_corr%ao_head)
+      END IF
       IF (bs_env%rtp_method == rtp_method_bse .OR. &
           bs_env%rtp_method == rtp_method_bse_linearized) THEN
          CALL sum_W_MIC_freq_zero(bs_env, fm_W_time)
@@ -424,7 +433,8 @@ CONTAINS
 !>          ε(0) = Id + Aᵀ χ(0) A ,   W_f(0) = M⁺ W(0) M⁺ = A (ε⁻¹(0) − Id) Aᵀ ,
 !>
 !>        plus the Γ-point correction at ω = 0 (q0_corr_add_folded_to_W, static frequency set):
-!>        1D, 2D W_f(0) += M⁺_c ΔW(0) M⁺_c; 3D W_f(0) += (1/ε_0(0) − 1) M⁺ K M⁺.
+!>        1D, 2D W_f(0) += M⁺_c ΔW(0) M⁺_c; 3D W_f(0) += (1/ε_0(0) − 1) M⁺ K M⁺; none for a GPW slab,
+!>        whose head enters Σ^c(0) in the AO basis.
 !>        Needs the correction prepared with the static frequency set (qc%ready, qc%static).
 !> \param bs_env band-structure environment; time grid, M⁺(0), correction data
 !> \param qs_env QS environment
@@ -471,8 +481,11 @@ CONTAINS
       CALL cp_fm_release(fm_A)
       CALL cp_fm_release(fm_AAt)
 
-      ! 4. Γ-point correction at ω = 0 in the same folded representation
-      CALL q0_corr_add_folded_to_W(bs_env, qs_env, fm_W_MIC_freq_zero)
+      ! 4. Γ-point correction at ω = 0 in the same folded representation; GPW slabs: nothing, the
+      !    head enters Σ^c(0) in the AO basis (q0_corr_ao_head_sigma)
+      IF (.NOT. bs_env%q0_corr%ao_head) THEN
+         CALL q0_corr_add_folded_to_W(bs_env, qs_env, fm_W_MIC_freq_zero)
+      END IF
 
       IF (bs_env%unit_nr > 0) THEN
          WRITE (bs_env%unit_nr, '(T2,A,T58,A,F7.1,A)') &
