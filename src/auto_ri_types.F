@@ -40,7 +40,7 @@ MODULE auto_ri_types
 
    PUBLIC :: auto_ri_release, auto_ri_type, auto_ri_contraction_of_atom, &
              auto_ri_contraction_of_all_atoms, read_auto_ri_input, print_auto_ri_input, &
-             auto_ri_contract_ri_matrix, auto_ri_contract_ri_vector
+             auto_ri_contract_ri_matrix, auto_ri_contract_ri_vector, auto_ri_expand_ri_matrix
 
    TYPE auto_ri_type
 
@@ -65,6 +65,11 @@ MODULE auto_ri_types
       ! Two-center matrices M_pq and V_pq of optimized RI basis set
       TYPE(cp_fm_type)                :: V_pq = cp_fm_type()
       TYPE(cp_fm_type)                :: M_pq_inv = cp_fm_type()
+      ! Molecule, forces: the generalized eigenpairs M_pq X = M_AA X diag(λ) of M_pq_inv =
+      ! X diag(λ/(λ² + µ²)) Xᵀ are kept (keep_metric_eigenpairs, set by the caller)
+      LOGICAL                         :: keep_metric_eigenpairs = .FALSE.
+      TYPE(cp_fm_type)                :: M_pq_eigenvectors = cp_fm_type()
+      REAL(KIND=dp), ALLOCATABLE      :: M_pq_eigenvalues(:)
       LOGICAL                         :: ready = .FALSE.
       INTEGER, ALLOCATABLE            :: sizes_opt_RI(:)
       INTEGER, ALLOCATABLE            :: sizes_ref_RI(:)
@@ -94,6 +99,8 @@ CONTAINS
       IF (ALLOCATED(auto_ri%U_Pp_atom_offset)) DEALLOCATE (auto_ri%U_Pp_atom_offset)
       CALL cp_fm_release(auto_ri%V_pq)
       CALL cp_fm_release(auto_ri%M_pq_inv)
+      CALL cp_fm_release(auto_ri%M_pq_eigenvectors)
+      IF (ALLOCATED(auto_ri%M_pq_eigenvalues)) DEALLOCATE (auto_ri%M_pq_eigenvalues)
       auto_ri%ready = .FALSE.
 
       CALL timestop(handle)
@@ -225,6 +232,69 @@ CONTAINS
    END SUBROUTINE auto_ri_contract_ri_matrix
 
 ! **************************************************************************************************
+!> \brief Expands a two-centre matrix of the AUTO_RI functions φ_p = Σ_P U_Pp φ_P to the reference
+!>        RI functions (the derivative with respect to A_PQ of a function of A_pq = Σ_PQ U_Pp A_PQ U_Qq
+!>        at a fixed U):
+!>
+!>          Γ_PQ = Σ_pq U_Pp Γ_pq U_Qq,   U = diag_A(U^A)  (atom-diagonal)
+!>
+!>        with the two half transformations of auto_ri_contract_ri_matrix, H = U Γ and
+!>        B = U Hᵀ = (U Γ Uᵀ)ᵀ, atom block by atom block
+!> \param auto_ri AUTO_RI basis with its contraction U^A of every atom A
+!> \param fm_opt Γ_pq, n_opt x n_opt in the AUTO_RI functions
+!> \param fm_ref Γ_PQ, n_ref x n_ref, created by the caller in the BLACS context of fm_opt
+! **************************************************************************************************
+   SUBROUTINE auto_ri_expand_ri_matrix(auto_ri, fm_opt, fm_ref)
+      TYPE(auto_ri_type), INTENT(IN)                     :: auto_ri
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_opt, fm_ref
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'auto_ri_expand_ri_matrix'
+
+      INTEGER                                            :: handle, n_opt, n_ref
+      TYPE(cp_blacs_env_type), POINTER                   :: ctx_col
+      TYPE(cp_fm_type)                                   :: fm_A, fm_B, fm_Bt, fm_H, fm_Ht
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      CALL timeset(routineN, handle)
+
+      CPASSERT(auto_ri%ready)
+      n_ref = SUM(auto_ri%sizes_ref_RI)
+      n_opt = SUM(auto_ri%sizes_opt_RI)
+
+      ! BLACS grid 1 x n_proc: every rank holds complete columns, local row = global row
+      para_env => fm_opt%matrix_struct%para_env
+      NULLIFY (ctx_col)
+      CALL cp_blacs_env_create(ctx_col, para_env, blacs_grid_layout=BLACS_GRID_ROW)
+      CPASSERT(ctx_col%num_pe(1) == 1)
+
+      ! H_Pq = Σ_p U_Pp Γ_pq
+      CALL create_fm_in_context(fm_A, ctx_col, n_opt, n_opt)
+      CALL cp_fm_copy_general(fm_opt, fm_A, para_env)
+      CALL create_fm_in_context(fm_H, ctx_col, n_ref, n_opt)
+      CALL auto_ri_contract_rows(auto_ri, fm_A, fm_H, expand=.TRUE.)
+      CALL cp_fm_release(fm_A)
+
+      ! B_QP = Σ_q U_Qq (Hᵀ)_qP = Γ_PQ
+      CALL create_fm_in_context(fm_Ht, ctx_col, n_opt, n_ref)
+      CALL cp_fm_transpose(fm_H, fm_Ht)
+      CALL cp_fm_release(fm_H)
+      CALL create_fm_in_context(fm_B, ctx_col, n_ref, n_ref)
+      CALL auto_ri_contract_rows(auto_ri, fm_Ht, fm_B, expand=.TRUE.)
+      CALL cp_fm_release(fm_Ht)
+
+      ! Γ_PQ = (Bᵀ)_PQ into the layout of fm_ref
+      CALL create_fm_in_context(fm_Bt, ctx_col, n_ref, n_ref)
+      CALL cp_fm_transpose(fm_B, fm_Bt)
+      CALL cp_fm_release(fm_B)
+      CALL cp_fm_copy_general(fm_Bt, fm_ref, para_env)
+      CALL cp_fm_release(fm_Bt)
+      CALL cp_blacs_env_release(ctx_col)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE auto_ri_expand_ri_matrix
+
+! **************************************************************************************************
 !> \brief Creates an n_row x n_col full matrix in a BLACS context
 !> \param fm_matrix the matrix
 !> \param context BLACS context
@@ -251,27 +321,38 @@ CONTAINS
 !>
 !>          C_pj = Σ_P U_Pp X_Pj,   C(p ∈ A, :) = U^Aᵀ X(P ∈ A, :)  for every atom A
 !>
-!>        one DGEMM per atom, O(N_ref n_opt^A) per atom and column
+!>        one DGEMM per atom, O(N_ref n_opt^A) per atom and column; with expand the other
+!>        direction, C_Pj = Σ_p U_Pp X_pj
 !> \param auto_ri AUTO_RI basis with its contraction U^A of every atom A
-!> \param fm_X X, n_ref rows (reference RI functions φ_P)
-!> \param fm_C C, n_opt rows (AUTO_RI functions φ_p), the same columns as X
+!> \param fm_X X, n_ref rows (reference RI functions φ_P); n_opt rows with expand
+!> \param fm_C C, n_opt rows (AUTO_RI functions φ_p), the same columns as X; n_ref rows with expand
+!> \param expand C = U X instead of C = Uᵀ X (optional, default no)
 ! **************************************************************************************************
-   SUBROUTINE auto_ri_contract_rows(auto_ri, fm_X, fm_C)
+   SUBROUTINE auto_ri_contract_rows(auto_ri, fm_X, fm_C, expand)
       TYPE(auto_ri_type), INTENT(IN)                     :: auto_ri
       TYPE(cp_fm_type), INTENT(IN)                       :: fm_X, fm_C
+      LOGICAL, INTENT(IN), OPTIONAL                      :: expand
 
       INTEGER                                            :: iatom, ld_C, ld_X, n_atom, ncol_local, &
                                                             ncol_local_C, nrow_local_C, &
                                                             nrow_local_X
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: first_opt, first_ref
       INTEGER, DIMENSION(:), POINTER                     :: row_indices_C, row_indices_X
+      LOGICAL                                            :: my_expand
 
       CALL cp_fm_get_info(fm_X, nrow_local=nrow_local_X, ncol_local=ncol_local, &
                           row_indices=row_indices_X)
       CALL cp_fm_get_info(fm_C, nrow_local=nrow_local_C, ncol_local=ncol_local_C, &
                           row_indices=row_indices_C)
-      CPASSERT(nrow_local_X == SUM(auto_ri%sizes_ref_RI))
-      CPASSERT(nrow_local_C == SUM(auto_ri%sizes_opt_RI))
+      my_expand = .FALSE.
+      IF (PRESENT(expand)) my_expand = expand
+      IF (my_expand) THEN
+         CPASSERT(nrow_local_X == SUM(auto_ri%sizes_opt_RI))
+         CPASSERT(nrow_local_C == SUM(auto_ri%sizes_ref_RI))
+      ELSE
+         CPASSERT(nrow_local_X == SUM(auto_ri%sizes_ref_RI))
+         CPASSERT(nrow_local_C == SUM(auto_ri%sizes_opt_RI))
+      END IF
       CPASSERT(ncol_local_C == ncol_local)
       IF (nrow_local_X > 0) THEN
          CPASSERT(row_indices_X(nrow_local_X) == nrow_local_X)
@@ -295,13 +376,28 @@ CONTAINS
 
       ! U^A is stored column-major, n_ref^A x n_opt^A
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
-!$OMP             SHARED(auto_ri, fm_C, fm_X, first_opt, first_ref, ld_C, ld_X, n_atom, ncol_local)
+!$OMP             SHARED(auto_ri, fm_C, fm_X, first_opt, first_ref, ld_C, ld_X, my_expand, n_atom, &
+!$OMP                    ncol_local)
       DO iatom = 1, n_atom
-         IF (auto_ri%sizes_opt_RI(iatom) == 0) CYCLE
-         CALL dgemm('T', 'N', auto_ri%sizes_opt_RI(iatom), ncol_local, auto_ri%sizes_ref_RI(iatom), &
-                    1.0_dp, auto_ri%U_Pp_atom(auto_ri%U_Pp_atom_offset(iatom)), auto_ri%sizes_ref_RI(iatom), &
-                    fm_X%local_data(first_ref(iatom) + 1, 1), ld_X, &
-                    0.0_dp, fm_C%local_data(first_opt(iatom) + 1, 1), ld_C)
+         IF (my_expand) THEN
+            IF (auto_ri%sizes_ref_RI(iatom) == 0) CYCLE
+            IF (auto_ri%sizes_opt_RI(iatom) == 0) THEN
+               ! no AUTO_RI function on the atom: its reference rows are zero
+               fm_C%local_data(first_ref(iatom) + 1:first_ref(iatom) + auto_ri%sizes_ref_RI(iatom), &
+                               1:ncol_local) = 0.0_dp
+               CYCLE
+            END IF
+            CALL dgemm('N', 'N', auto_ri%sizes_ref_RI(iatom), ncol_local, auto_ri%sizes_opt_RI(iatom), &
+                       1.0_dp, auto_ri%U_Pp_atom(auto_ri%U_Pp_atom_offset(iatom)), auto_ri%sizes_ref_RI(iatom), &
+                       fm_X%local_data(first_opt(iatom) + 1, 1), ld_X, &
+                       0.0_dp, fm_C%local_data(first_ref(iatom) + 1, 1), ld_C)
+         ELSE
+            IF (auto_ri%sizes_opt_RI(iatom) == 0) CYCLE
+            CALL dgemm('T', 'N', auto_ri%sizes_opt_RI(iatom), ncol_local, auto_ri%sizes_ref_RI(iatom), &
+                       1.0_dp, auto_ri%U_Pp_atom(auto_ri%U_Pp_atom_offset(iatom)), auto_ri%sizes_ref_RI(iatom), &
+                       fm_X%local_data(first_ref(iatom) + 1, 1), ld_X, &
+                       0.0_dp, fm_C%local_data(first_opt(iatom) + 1, 1), ld_C)
+         END IF
       END DO
 !$OMP END PARALLEL DO
 

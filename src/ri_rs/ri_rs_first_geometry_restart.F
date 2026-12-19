@@ -31,8 +31,7 @@ MODULE ri_rs_first_geometry_restart
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_first_geometry_restart'
 
    PUBLIC :: discard_auto_ri_basis_of_first_geometry, grid_and_auto_ri_from_first_geometry, &
-             store_grid_and_auto_ri_of_first_geometry, auto_ri_basis_from_first_geometry, &
-             store_auto_ri_basis_of_first_geometry
+             store_grid_and_auto_ri_of_first_geometry
 
 CONTAINS
 
@@ -114,18 +113,22 @@ CONTAINS
 !> \param particle_set atoms of the run, for the element of each atom in the file
 !> \param para_env ranks of the run; the source rank writes the file
 !> \param method RI_RS_RPA or HF_RI_RS, part of the file name
+!> \param write_file write the restart file (default); .FALSE. keeps the data for the later
+!>        geometries of this run only (RI-RS HFX without k-points)
 ! **************************************************************************************************
    SUBROUTINE store_grid_and_auto_ri_of_first_geometry(first_geometry, ri_rs, auto_ri, &
                                                        particle_set, &
-                                                       para_env, method)
+                                                       para_env, method, write_file)
       TYPE(ri_rs_first_geometry_type), INTENT(INOUT)     :: first_geometry
       TYPE(ri_rs_env), INTENT(IN)                        :: ri_rs
       TYPE(auto_ri_type), INTENT(IN)                     :: auto_ri
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(mp_para_env_type), POINTER                    :: para_env
       CHARACTER(LEN=*), INTENT(IN)                       :: method
+      LOGICAL, INTENT(IN), OPTIONAL                      :: write_file
 
-      LOGICAL                                            :: auto_ri_basis_is_new, grid_is_new
+      LOGICAL                                            :: auto_ri_basis_is_new, grid_is_new, &
+                                                            my_write_file
 
       grid_is_new = .NOT. first_geometry%available
       auto_ri_basis_is_new = auto_ri%enabled .AND. .NOT. ALLOCATED(first_geometry%U_Pp_atom)
@@ -139,7 +142,9 @@ CONTAINS
          first_geometry%available = .TRUE.
       END IF
       CALL store_auto_ri_basis_of_first_geometry(first_geometry, auto_ri)
-      IF ((grid_is_new .OR. auto_ri_basis_is_new) .AND. para_env%is_source()) THEN
+      my_write_file = .TRUE.
+      IF (PRESENT(write_file)) my_write_file = write_file
+      IF (my_write_file .AND. (grid_is_new .OR. auto_ri_basis_is_new) .AND. para_env%is_source()) THEN
          CALL write_first_geometry_restart_file(first_geometry, particle_set, method)
       END IF
 

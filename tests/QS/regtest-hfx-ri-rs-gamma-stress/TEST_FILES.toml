@@ -1,0 +1,24 @@
+# Forces and analytic stress tensor of Hartree-Fock exchange with RI-RS without k-points
+# (DFT%XC%HF%RI_RS without DFT%KPOINTS) at the Gamma point of periodic cells: 01 HF 3D He crystal,
+# Coulomb (Ewald sum and Madelung term); 02 HF 2D H2O layer, TRUNCATED; 03 HF 2D H2O layer,
+# SHORTRANGE, AUTO_RI basis; 04 PBE0 3D H2O, Coulomb, ADMM. Energies only: QS/regtest-hfx-ri-rs-gamma
+"01_RIRS_HF_He_3D_COULOMB_forces_stress.inp"             = [
+  {matcher = "M011", tol = 1e-8, ref = -5.782369726066079},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -1.86856253E-03},
+  {matcher = "M031", tol = 1e-4, ref = -1.60042681848E+05}
+]
+"02_RIRS_HF_H2O_2D_TRUNCATED_forces_stress.inp"          = [
+  {matcher = "M011", tol = 1e-8, ref = -16.871182187950854},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 2.01712507E-02},
+  {matcher = "M031", tol = 1e-4, ref = -5.83042771706E+02}
+]
+"03_RIRS_HF_H2O_2D_SHORTRANGE_AUTO_RI_forces_stress.inp" = [
+  {matcher = "M011", tol = 1e-8, ref = -15.551620665907127},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.85590886E-02},
+  {matcher = "M031", tol = 1e-4, ref = 5.99385976797E+03}
+]
+"04_RIRS_PBE0_H2O_3D_ADMM_forces_stress.inp"             = [
+  {matcher = "M011", tol = 1e-8, ref = -17.210125682281983},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.47840671E-02},
+  {matcher = "M031", tol = 1e-4, ref = 1.12568394576E+04}
+]

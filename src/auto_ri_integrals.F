@@ -40,6 +40,7 @@ MODULE auto_ri_integrals
    USE cp_fm_types,                     ONLY: cp_fm_create,&
                                               cp_fm_get_info,&
                                               cp_fm_release,&
+                                              cp_fm_to_fm,&
                                               cp_fm_type
    USE generic_os_integrals,            ONLY: int_operators_r12_ab_os
    USE ieee_arithmetic,                 ONLY: ieee_is_finite
@@ -76,7 +77,8 @@ MODULE auto_ri_integrals
 
    PUBLIC :: compute_int_3c, initialize_auto_ri_integrals, add_RI_metric_regularization, &
              reference_RI_metric_is_indefinite, compute_reference_M_PQ_inv_factor, &
-             compute_M_pq_inv_and_V_pq_molecular, reference_M_eigenval_threshold
+             compute_M_pq_inv_and_V_pq_molecular, reference_M_eigenval_threshold, &
+             optimized_M_regularization
 
 CONTAINS
 
@@ -670,6 +672,14 @@ CONTAINS
 
       ALLOCATE (eigenval(RI_size_opt))
       CALL cp_fm_geeig(M_pq, M_pq_AA, X_pq, eigenval, work)
+      IF (auto_ri%keep_metric_eigenpairs) THEN
+         ! forces: X and λ (M_AA is constant: pairs of functions of one atom)
+         CALL cp_fm_release(auto_ri%M_pq_eigenvectors)
+         IF (ALLOCATED(auto_ri%M_pq_eigenvalues)) DEALLOCATE (auto_ri%M_pq_eigenvalues)
+         CALL cp_fm_create(auto_ri%M_pq_eigenvectors, X_pq%matrix_struct)
+         CALL cp_fm_to_fm(X_pq, auto_ri%M_pq_eigenvectors)
+         ALLOCATE (auto_ri%M_pq_eigenvalues, SOURCE=eigenval)
+      END IF
       CALL compute_optimized_M_pq_inv_factors(eigenval, factors)
       CALL cp_fm_column_scale(X_pq, factors)
       CALL cp_fm_syrk("U", "N", RI_size_opt, 1.0_dp, X_pq, 1, 1, 0.0_dp, &

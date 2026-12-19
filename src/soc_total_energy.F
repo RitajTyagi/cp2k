@@ -57,7 +57,6 @@
 MODULE soc_total_energy
    USE atomic_kind_types,               ONLY: atomic_kind_type
    USE core_ppnl,                       ONLY: build_core_ppnl
-   USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_cfm_basic_linalg,             ONLY: cp_cfm_column_scale,&
                                               cp_cfm_get_diag
    USE cp_cfm_diag,                     ONLY: cp_cfm_heevd
@@ -65,23 +64,17 @@ MODULE soc_total_energy
                                               cp_cfm_get_info,&
                                               cp_cfm_release,&
                                               cp_cfm_to_cfm,&
-                                              cp_cfm_type,&
-                                              cp_fm_to_cfm
+                                              cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_copy, dbcsr_create, dbcsr_iterator_blocks_left, dbcsr_iterator_next_block, &
         dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_p_type, dbcsr_set, &
         dbcsr_type_antisymmetric
    USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
-   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
-                                              dbcsr_allocate_matrix_set,&
+   USE cp_dbcsr_operations,             ONLY: dbcsr_allocate_matrix_set,&
                                               dbcsr_deallocate_matrix_set
-   USE cp_fm_diag,                      ONLY: cp_fm_geeig_canon,&
-                                              set_removed_eigval_to
-   USE cp_fm_types,                     ONLY: cp_fm_copy_general,&
-                                              cp_fm_create,&
-                                              cp_fm_release,&
-                                              cp_fm_to_fm,&
+   USE cp_fm_diag,                      ONLY: set_removed_eigval_to
+   USE cp_fm_types,                     ONLY: cp_fm_release,&
                                               cp_fm_type
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_get_default_io_unit,&
@@ -99,19 +92,15 @@ MODULE soc_total_energy
                                               section_vals_get_subs_vals,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
-   USE kpoint_methods,                  ONLY: kpoint_env_initialize,&
-                                              kpoint_initialize_mo_set,&
-                                              kpoint_initialize_mos
    USE kpoint_types,                    ONLY: get_kpoint_info,&
-                                              kpoint_create,&
                                               kpoint_env_type,&
                                               kpoint_release,&
                                               kpoint_type
-   USE kpoint_z_vector_solver,          ONLY: ao_matrix_on_all_ranks_create,&
-                                              ao_matrix_rs_in_orbital_basis,&
+   USE kpoint_z_vector_solver,          ONLY: ao_matrix_rs_in_orbital_basis,&
                                               bloch_matrices_from_orbital_basis,&
                                               density_matrix_rs_from_bloch_matrices,&
                                               forces_from_relaxed_density_matrix_kp,&
+                                              kpoints_with_all_scf_orbitals,&
                                               orbital_basis_matrices_create,&
                                               orbital_basis_matrices_release,&
                                               relaxed_density_matrix_kp_from_z_vector
@@ -694,102 +683,6 @@ CONTAINS
       END IF
 
    END SUBROUTINE abort_if_soc_settings_not_implemented
-
-! **************************************************************************************************
-!> \brief Returns a kpoint_type with all n_AO SCF orbitals C_μn(k) and orbital energies ε_n(k) at
-!>        every k point, in which the spinors are expanded.
-!>        SCF with k-points: the kpoint_type of the SCF; nothing is computed (needs ADDED_MOS -1).
-!>        SCF at the Γ point only: qs_env has no kpoint_type and only the occupied orbitals. A
-!>        kpoint_type with the single k point Γ is created here. It gets the orbitals of the SCF
-!>        if these are all n_AO orbitals (diagonalisation with ADDED_MOS -1); otherwise (OT, fewer
-!>        orbitals) the Kohn-Sham matrix is diagonalised for all n_AO orbitals (canonical
-!>        orthogonalisation with SCF%EPS_EIGVAL). With it, the same routines compute spinors,
-!>        energy and forces with k-points and at the Γ point. The caller releases it.
-!> \param qs_env ...
-!> \param kpoints ...
-! **************************************************************************************************
-   SUBROUTINE kpoints_with_all_scf_orbitals(qs_env, kpoints)
-      TYPE(qs_environment_type), POINTER                 :: qs_env
-      TYPE(kpoint_type), POINTER                         :: kpoints
-
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'kpoints_with_all_scf_orbitals'
-
-      INTEGER                                            :: handle, n_ao, n_mo
-      LOGICAL                                            :: do_kpoints
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues, occupation
-      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
-      TYPE(cp_fm_type)                                   :: fm_ks, fm_mo, fm_mo_k_group, fm_s, &
-                                                            fm_work
-      TYPE(cp_fm_type), POINTER                          :: mo_coeff
-      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks, matrix_s
-      TYPE(kpoint_env_type), POINTER                     :: kp
-      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
-      TYPE(mp_para_env_type), POINTER                    :: para_env
-      TYPE(qs_scf_env_type), POINTER                     :: scf_env
-      TYPE(scf_control_type), POINTER                    :: scf_control
-
-      CALL timeset(routineN, handle)
-
-      NULLIFY (kpoints)
-      CALL get_qs_env(qs_env, do_kpoints=do_kpoints, mos=mos)
-      CALL get_mo_set(mos(1), nao=n_ao)
-
-      IF (do_kpoints) THEN
-         ! the k points of the SCF
-         CALL get_qs_env(qs_env, kpoints=kpoints)
-         CALL get_mo_set(kpoints%kp_env(1)%mos(1), nmo=n_mo)
-         IF (n_mo < n_ao) THEN
-            CALL cp_abort(__LOCATION__, "DFT%SOC with k points needs all orbitals of the SCF: "// &
-                          "set SCF%ADDED_MOS -1.")
-         END IF
-      ELSE
-         CALL get_qs_env(qs_env, para_env=para_env, blacs_env=blacs_env, matrix_ks=matrix_ks, &
-                         matrix_s=matrix_s, scf_control=scf_control, scf_env=scf_env)
-         ! a kpoint_type with the single k point Γ
-         CALL kpoint_create(kpoints)
-         kpoints%kp_scheme = "GAMMA"
-         kpoints%nkp = 1
-         ALLOCATE (kpoints%xkp(3, 1), kpoints%wkp(1))
-         kpoints%xkp(:, 1) = 0.0_dp
-         kpoints%wkp(1) = 1.0_dp
-         CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-         CALL kpoint_initialize_mos(kpoints, mos, added_mos=n_ao)
-         CALL kpoint_initialize_mo_set(kpoints)
-         kp => kpoints%kp_env(1)
-
-         CALL ao_matrix_on_all_ranks_create(kpoints, fm_mo)
-         CALL get_mo_set(mos(1), nmo=n_mo, mo_coeff=mo_coeff, eigenvalues=eigenvalues, &
-                         occupation_numbers=occupation)
-         ! occupations of the SCF (with SCF%SMEAR fractional); orbitals beyond n_mo are empty
-         kp%mos(1)%occupation_numbers(:) = 0.0_dp
-         kp%mos(1)%occupation_numbers(1:n_mo) = occupation(1:n_mo)
-         IF (n_mo == n_ao .AND. scf_env%method == general_diag_method_nr) THEN
-            ! SCF by diagonalisation with ADDED_MOS -1: the SCF has all n_AO orbitals
-            CALL cp_fm_to_fm(mo_coeff, fm_mo)
-            kp%mos(1)%eigenvalues(:) = eigenvalues(:)
-         ELSE
-            ! all n_AO orbitals and orbital energies of the Kohn-Sham matrix at the Γ point
-            CALL ao_matrix_on_all_ranks_create(kpoints, fm_ks)
-            CALL ao_matrix_on_all_ranks_create(kpoints, fm_s)
-            CALL ao_matrix_on_all_ranks_create(kpoints, fm_work)
-            CALL copy_dbcsr_to_fm(matrix_ks(1)%matrix, fm_ks)
-            CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, fm_s)
-            CALL cp_fm_geeig_canon(fm_ks, fm_s, fm_mo, kp%mos(1)%eigenvalues, fm_work, &
-                                   scf_control%eps_eigval)
-            CALL cp_fm_release(fm_ks)
-            CALL cp_fm_release(fm_s)
-            CALL cp_fm_release(fm_work)
-         END IF
-         CALL cp_fm_create(fm_mo_k_group, kp%mos(1)%cmo_coeff%matrix_struct)
-         CALL cp_fm_copy_general(fm_mo, fm_mo_k_group, para_env)
-         CALL cp_fm_to_cfm(msourcer=fm_mo_k_group, mtarget=kp%mos(1)%cmo_coeff)
-         CALL cp_fm_release(fm_mo)
-         CALL cp_fm_release(fm_mo_k_group)
-      END IF
-
-      CALL timestop(handle)
-
-   END SUBROUTINE kpoints_with_all_scf_orbitals
 
 ! **************************************************************************************************
 !> \brief Spinors in the basis of the SCF orbitals: diagonalises h_nσ,n'σ'(k) of the module header

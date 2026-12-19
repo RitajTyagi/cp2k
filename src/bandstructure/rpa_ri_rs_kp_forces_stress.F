@@ -14,6 +14,7 @@
 MODULE rpa_ri_rs_kp_forces_stress
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
                                               get_atomic_kind_set
+   USE cell_types,                      ONLY: cell_type
    USE cp_cfm_types,                    ONLY: cp_cfm_create,&
                                               cp_cfm_get_submatrix,&
                                               cp_cfm_release,&
@@ -30,7 +31,8 @@ MODULE rpa_ri_rs_kp_forces_stress
    USE gw_ri_rs_kp_types,               ONLY: gwkp_type,&
                                               rpa_forces_stress_type
    USE gw_ri_rs_kp_utils,               ONLY: sum_of_squared_occupations
-   USE input_constants,                 ONLY: do_method_gapw
+   USE input_constants,                 ONLY: do_method_gapw,&
+                                              do_method_gpw
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
                                               section_vals_type
@@ -95,7 +97,9 @@ MODULE rpa_ri_rs_kp_forces_stress
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'rpa_ri_rs_kp_forces_stress'
 
    PUBLIC :: abort_if_rpa_forces_not_implemented, &
-             add_rpa_ri_rs_forces_and_stress
+             add_forces_and_stress_to_qs_env, &
+             add_rpa_ri_rs_forces_and_stress, &
+             minus_xc_energy_forces_and_ao_operator
 
 CONTAINS
 
@@ -228,9 +232,11 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Stops if the SCF uses a method for which the RI_RS_RPA forces and stress are not
-!>        implemented, or has fewer orbitals than basis functions. The forces are the derivative
-!>        of the energy with a semilocal functional: no derivative of the core correction density,
-!>        of ADMM, of exact exchange in the SCF or of the DFT+U energy.
+!>        implemented, or has fewer orbitals than basis functions (k-points). The forces are the
+!>        derivative of the energy with a semilocal functional: no derivative of the core
+!>        correction density, of ADMM, of exact exchange in the SCF or of the DFT+U energy.
+!>        Without k-points: forces of molecules and of 1D, 2D and 3D cells at the Γ-point, stress
+!>        of 3D cells.
 !> \param qs_env Quickstep environment of the converged SCF
 !> \param bs_env Band-structure environment, tells whether the occupations are smeared
 ! **************************************************************************************************
@@ -239,23 +245,40 @@ CONTAINS
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
 
       INTEGER                                            :: n_mo
-      LOGICAL                                            :: hybrid_functional
+      LOGICAL                                            :: do_kpoints, hybrid_functional
+      TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(kpoint_type), POINTER                         :: kpoints
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       TYPE(section_vals_type), POINTER                   :: hf_section
+      TYPE(virial_type), POINTER                         :: virial
 
-      CALL get_qs_env(qs_env, dft_control=dft_control, qs_kind_set=qs_kind_set, kpoints=kpoints)
-      ! the Z-vector equation of kpoint_z_vector_solver works in the basis of all SCF orbitals
-      CALL get_mo_set(kpoints%kp_env(1)%mos(1), nmo=n_mo)
-      IF (n_mo < bs_env%n_ao) THEN
-         CALL cp_abort(__LOCATION__, &
-                       "RI_RS_RPA forces and stress need SCF%ADDED_MOS -1 (all orbitals)")
-      END IF
-      IF (kpoints%symmetry) THEN
-         CALL cp_abort(__LOCATION__, &
-                       "RI_RS_RPA forces and stress need k points without "// &
-                       "spatial symmetry: set KPOINTS%SYMMETRY OFF")
+      CALL get_qs_env(qs_env, dft_control=dft_control, qs_kind_set=qs_kind_set, kpoints=kpoints, &
+                      do_kpoints=do_kpoints, cell=cell, virial=virial)
+      IF (do_kpoints) THEN
+         ! the Z-vector equation of kpoint_z_vector_solver works in the basis of all SCF orbitals
+         CALL get_mo_set(kpoints%kp_env(1)%mos(1), nmo=n_mo)
+         IF (n_mo < bs_env%n_ao) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "RI_RS_RPA forces and stress need SCF%ADDED_MOS -1 (all orbitals)")
+         END IF
+         IF (kpoints%symmetry) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "RI_RS_RPA forces and stress need k points without "// &
+                          "spatial symmetry: set KPOINTS%SYMMETRY OFF")
+         END IF
+      ELSE
+         ! molecule or Γ-point cell (rpa_ri_rs_gamma_forces)
+         IF (virial%pv_availability .AND. (.NOT. virial%pv_numer) .AND. &
+             COUNT(cell%perd /= 0) /= 3) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "RI_RS_RPA without k-points: the analytic stress tensor is "// &
+                          "implemented only for 3D cells; use a numerical stress")
+         END IF
+         IF (dft_control%qs_control%method_id /= do_method_gpw) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "RI_RS_RPA forces without k-points are implemented only with METHOD GPW")
+         END IF
       END IF
       IF (dft_control%use_kinetic_energy_density) THEN
          CALL cp_abort(__LOCATION__, &
@@ -284,8 +307,9 @@ CONTAINS
          CALL cp_abort(__LOCATION__, &
                        "RI_RS_RPA forces and stress are not implemented for hybrid functionals")
       END IF
-      ! without smearing, E_c^RPA and the Z-vector contain 1/(ε_a - ε_i)
-      IF (bs_env%temperature == 0.0_dp .AND. &
+      ! without smearing, E_c^RPA and the Z-vector contain 1/(ε_a - ε_i); the band edges of the
+      ! k mesh are known here (without k-points: rpa_ri_rs_gamma_forces)
+      IF (do_kpoints .AND. bs_env%temperature == 0.0_dp .AND. &
           bs_env%band_edges_scf%IDBG < 0.1_dp/evolt) THEN
          CALL cp_warn(__LOCATION__, &
                       "The SCF band gap on the k mesh is below 0.1 eV: RI_RS_RPA forces and "// &
@@ -450,17 +474,8 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief -E^xc[n] of the SCF density n: adds its forces and stress at the fixed SCF density matrix
 !>        D^σ_μν(R) to qs_env and returns its one-body operator -⟨ψ^σ_pk|v^xc_σ|ψ^σ_qk⟩ for the
-!>        unrelaxed density matrix. The force is
-!>
-!>          -Σ_σ Σ_μν,R D^σ_μν(R) ∂/∂R_A ⟨ϕ_μ|v^xc_σ|ϕ_ν(· - R)⟩,
-!>
-!>        and the stress adds the plane-wave xc stress of -E^xc[n]. With GAPW, E^xc[n] is
-!>
-!>          E^xc[ñ] + Σ_A (E^xc[n_A¹] - E^xc[ñ_A¹]),
-!>
-!>        ñ: soft density on the grid, n_A¹, ñ_A¹: one-centre densities of atom A; the one-centre
-!>        terms depend on the atomic positions through the projections ⟨p_A|ϕ_μ⟩.
-!>
+!>        unrelaxed density matrix (minus_xc_energy_forces_and_ao_operator, then the k points of
+!>        the SCF mesh).
 !> \param qs_env Quickstep environment of the converged SCF; its forces and virial are updated
 !> \param bs_env k mesh of the SCF without symmetry: orbitals cfm_mo_coeff_kp, para_env that owns
 !>        the k points
@@ -471,12 +486,50 @@ CONTAINS
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
       COMPLEX(KIND=dp), ALLOCATABLE, INTENT(OUT)         :: minus_xc_mo(:, :, :, :)
 
-      INTEGER                                            :: i_image, ikp, ispin, n_images, &
-                                                            n_kp_owned, nspins
+      INTEGER                                            :: ikp, ispin, n_kp_owned, nspins
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: minus_xc_ao
+
+      CALL minus_xc_energy_forces_and_ao_operator(qs_env, minus_xc_ao)
+      nspins = SIZE(minus_xc_ao, 1)
+      n_kp_owned = COUNT([(MODULO(ikp - 1, bs_env%para_env%num_pe) == bs_env%para_env%mepos, &
+                           ikp=1, bs_env%nkp_scf_desymm)])
+      ALLOCATE (minus_xc_mo(bs_env%n_ao, bs_env%n_ao, n_kp_owned, nspins))
+      DO ispin = 1, nspins
+         CALL ao_images_in_orbital_basis(qs_env, bs_env, minus_xc_ao, ispin, &
+                                         minus_xc_mo(:, :, :, ispin))
+      END DO
+      CALL dbcsr_deallocate_matrix_set(minus_xc_ao)
+
+   END SUBROUTINE forces_stress_and_operator_of_minus_xc_energy
+
+! **************************************************************************************************
+!> \brief -E^xc[n] of the SCF density n: adds its forces and stress at the fixed SCF density matrix
+!>        D^σ_μν(R) to qs_env and returns its one-body operator in the atomic-orbital basis,
+!>        -⟨ϕ_μ|v^xc_σ|ϕ_ν(· - R)⟩. The force is
+!>
+!>          -Σ_σ Σ_μν,R D^σ_μν(R) ∂/∂R_A ⟨ϕ_μ|v^xc_σ|ϕ_ν(· - R)⟩,
+!>
+!>        and the stress adds the plane-wave xc stress of -E^xc[n]. With GAPW, E^xc[n] is
+!>
+!>          E^xc[ñ] + Σ_A (E^xc[n_A¹] - E^xc[ñ_A¹]),
+!>
+!>        ñ: soft density on the grid, n_A¹, ñ_A¹: one-centre densities of atom A; the one-centre
+!>        terms depend on the atomic positions through the projections ⟨p_A|ϕ_μ⟩. Used with
+!>        k-points and at the Γ-point (one image).
+!>
+!> \param qs_env Quickstep environment of the converged SCF; its forces and virial are updated
+!> \param minus_xc_ao -⟨ϕ_μ|v^xc_σ|ϕ_ν(· - R)⟩, indexed (spin, image); allocated here, the caller
+!>        deallocates it
+! **************************************************************************************************
+   SUBROUTINE minus_xc_energy_forces_and_ao_operator(qs_env, minus_xc_ao)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: minus_xc_ao
+
+      INTEGER                                            :: i_image, ispin, n_images, nspins
       LOGICAL                                            :: pv_calculate, use_virial
       REAL(KIND=dp)                                      :: exc, exc1
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_p_spin, minus_xc_spin
-      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s, minus_xc_ao, rho_ao_kp
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s, rho_ao_kp
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(local_rho_type), POINTER                      :: local_rho_set
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
@@ -549,16 +602,8 @@ CONTAINS
                              rho_atom_external=local_rho_set%rho_atom_set, kscale=-1.0_dp)
          CALL local_rho_set_release(local_rho_set)
       END SELECT
-      n_kp_owned = COUNT([(MODULO(ikp - 1, bs_env%para_env%num_pe) == bs_env%para_env%mepos, &
-                           ikp=1, bs_env%nkp_scf_desymm)])
-      ALLOCATE (minus_xc_mo(bs_env%n_ao, bs_env%n_ao, n_kp_owned, nspins))
-      DO ispin = 1, nspins
-         CALL ao_images_in_orbital_basis(qs_env, bs_env, minus_xc_ao, ispin, &
-                                         minus_xc_mo(:, :, :, ispin))
-      END DO
-      CALL dbcsr_deallocate_matrix_set(minus_xc_ao)
 
-   END SUBROUTINE forces_stress_and_operator_of_minus_xc_energy
+   END SUBROUTINE minus_xc_energy_forces_and_ao_operator
 
 ! **************************************************************************************************
 !> \brief C^σ(k)ᴴ X(k) C^σ(k) of a real-space AO matrix X with images, for the k points of the SCF

@@ -52,6 +52,11 @@ MODULE gw_gamma_q0_corr_types
       REAL(KIND=dp), DIMENSION(3, 3)                   :: b_recip = 0.0_dp
       LOGICAL                                          :: V_zero_cached = .FALSE.
       TYPE(cp_fm_type)                                 :: fm_V_zero = cp_fm_type()
+      ! Ewald parameter ω, image box (SIZE_LATTICE_SUM) and k mesh of the lattice sum of V(0), set by
+      ! q0_corr_coulomb_at_zero and used by its derivative (q0_corr_coulomb_at_zero_forces)
+      REAL(KIND=dp)                                    :: V_zero_omega = 0.0_dp
+      INTEGER                                          :: V_zero_size_box = 0
+      INTEGER, DIMENSION(3)                            :: V_zero_nkp_grid = 0
       REAL(KIND=dp), ALLOCATABLE                       :: charge(:)
       REAL(KIND=dp)                                    :: charge_norm = 0.0_dp
       TYPE(cp_fm_type)                                 :: fm_F_density = cp_fm_type()

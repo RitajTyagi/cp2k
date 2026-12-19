@@ -279,7 +279,8 @@ Without the section [DFT/KPOINTS](#CP2K_INPUT.FORCE_EVAL.DFT.KPOINTS), the secti
 [RI_RS_RPA](#CP2K_INPUT.FORCE_EVAL.DFT.XC.WF_CORRELATION.RI_RS_RPA) computes the RPA total energy of
 the simulation cell at the $\Gamma$-point. The cell can be non-periodic (molecules) or periodic in
 one, two or three directions ([PERIODIC](#CP2K_INPUT.FORCE_EVAL.SUBSYS.CELL.PERIODIC)). Nuclear
-gradients and the stress tensor are not implemented yet.
+gradients are available for all these cells and the stress tensor for three-dimensional cells, see
+[Forces and stress without *k*-points](#forces-and-stress-without-k-points).
 
 ### Differences to the *k*-point formulas
 
@@ -325,6 +326,33 @@ energies, as with *k*-points. The orbitals can come from a diagonalization or fr
 transformation method ([OT](#CP2K_INPUT.FORCE_EVAL.DFT.SCF.OT)); the empty orbitals are computed
 after the SCF, and no [ADDED_MOS](#CP2K_INPUT.FORCE_EVAL.DFT.SCF.ADDED_MOS) are needed.
 
+### Forces and stress without *k*-points
+
+The forces and the stress tensor are the analytic derivatives of $E^\text{RPA}$ with respect to the
+atomic positions and the cell. The forces are computed for [RUN_TYPE](#CP2K_INPUT.GLOBAL.RUN_TYPE)
+`ENERGY_FORCE`, `GEO_OPT` and `MD` with the input of the energy calculation, the stress tensor of a
+three-dimensional cell with [STRESS_TENSOR](#CP2K_INPUT.FORCE_EVAL.STRESS_TENSOR) `ANALYTICAL` (for
+`CELL_OPT`, for example); no further keyword is needed.
+
+$E^\text{EXX}$ and $E_\text{c}^\text{RPA}$ depend on the atomic positions through the values
+$\phi_\mu(\mathbf{r}_\ell)$, the fit coefficients $Z_{\ell P}$, the matrices $M_{PQ}$ and $V_{PQ}$,
+and the SCF orbitals and their energies. The grid points move with their atoms. The derivatives with
+respect to the first four quantities are computed as for the
+[RI-RS Hartree-Fock exchange](../dft/hartree-fock/ri_rs_kpoints.md#molecules-and-large-cells-without-k-points):
+the derivative of $Z_{\ell P}$ follows from one more solution of the fit equations of every atom and
+needs the derivatives of the three-center integrals $(\mu\nu|P)$. The RPA energy is not stationary
+with respect to the SCF orbitals. Their change with the atomic positions enters through one Z-vector
+(coupled-perturbed Kohn-Sham) equation, which is solved iteratively and gives a relaxed density
+matrix; the force contributions of this density matrix are those of a DFT calculation. The
+right-hand side of the Z-vector equation is built from $\chi_{\ell\ell'}(i\tau)$, the Green's
+functions and the exchange matrix on the RI-RS grid points with multiplications of sparse matrices.
+The stress tensor consists of the same terms, with the derivatives with respect to the cell instead
+of the atomic positions.
+
+The selection of the grid points and the `AUTO_RI` basis do not follow the geometry: a geometry
+optimization or molecular dynamics run keeps those of its first geometry, so that all its geometries
+belong to one energy surface.
+
 ### Practical recommendations without *k*-points
 
 - **Coulomb interaction:** For molecules, $E^\text{EXX}$ and $E_\text{c}^\text{RPA}$ use the bare
@@ -364,5 +392,20 @@ after the SCF, and no [ADDED_MOS](#CP2K_INPUT.FORCE_EVAL.DFT.SCF.ADDED_MOS) are 
 - **Occupations:** Without *k*-points, the occupations have to be integer; Fermi-Dirac smearing
   stops with an error message. Closed-shell (RKS) and unrestricted (UKS) calculations are available,
   ROKS is not.
+- **Forces and stress:** They need the GPW method and an LDA or GGA functional in the SCF (no hybrid
+  or meta-GGA functional, no ADMM, no DFT+U, no pseudopotentials with non-linear core correction).
+  The forces are available for molecules and for cells that are periodic in one, two or three
+  directions, for RKS and UKS, with `AUTO_RI` and with an RI basis set from `&KIND`; the stress
+  tensor is available for three-dimensional cells, and CP2K stops if it is requested for another
+  cell. In a force calculation, the default of `RS_AO_RATIO` is 16. The analytic forces agree with
+  finite differences of the energy within $10^{-6}$ Ha/bohr (water molecule, hydrogen crystal, wires
+  and slabs of H$_2$ and water) and the stress tensor within 0.02 bar (hydrogen crystal in a
+  triclinic cell with `AUTO_RI`). The orbital response contains the inverse of the differences
+  between the energies of empty and occupied orbitals: the forces are inaccurate for a small gap
+  (CP2K prints a warning below 0.1 eV) and for open-shell systems with nearly degenerate orbitals.
+  For RI basis sets with nearly linearly dependent functions, see the advice on
+  [REGULARIZATION_RI](#CP2K_INPUT.FORCE_EVAL.DFT.XC.WF_CORRELATION.RI_RS_RPA.REGULARIZATION_RI) for
+  the [HFX forces](../dft/hartree-fock/ri_rs_kpoints.md#practical-advice-without-k-points). Inputs
+  are in the directory `tests/QS/regtest-rpa-realspace-gamma-forces`.
 - **Restart of $Z_{\ell P}$:** Without *k*-points, the RPA neither reads nor writes a restart file
   of $Z_{\ell P}$.

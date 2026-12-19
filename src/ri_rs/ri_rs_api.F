@@ -11,18 +11,22 @@
 ! **************************************************************************************************
 MODULE ri_rs_api
    USE ri_rs_ao_on_grid,                     ONLY: min_screening_exponent
-   USE ri_rs_first_geometry_restart,         ONLY: auto_ri_basis_from_first_geometry,&
-                                                   discard_auto_ri_basis_of_first_geometry,&
+   USE ri_rs_first_geometry_restart,         ONLY: discard_auto_ri_basis_of_first_geometry,&
                                                    grid_and_auto_ri_from_first_geometry,&
-                                                   store_auto_ri_basis_of_first_geometry,&
                                                    store_grid_and_auto_ri_of_first_geometry
    USE ri_rs_gamma_dbcsr_matrices,           ONLY: choose_grid_block_batches,&
                                                    ri_2c_matrix_gamma
    USE ri_rs_gamma_exchange,                 ONLY: add_madelung_exchange_term,&
                                                    create_ao_matrix_in_phi_layout,&
+                                                   exchange_energy_derivatives_gamma,&
+                                                   exchange_interaction_forces_gamma,&
                                                    exchange_interaction_in_ri_basis,&
                                                    exchange_matrix_gamma,&
-                                                   madelung_constant_3d
+                                                   madelung_constant_3d,&
+                                                   madelung_scale_strain_derivative
+   USE ri_rs_gamma_fit_forces,               ONLY: forces_stress_from_fit_coefficients_gamma
+   USE ri_rs_gamma_forces_stress,            ONLY: forces_from_ao_values_on_grid,&
+                                                   metric_and_interaction_adjoints
    USE ri_rs_grid_optimization,              ONLY: rs_ao_ratio_of_kind
    USE ri_rs_input,                          ONLY: read_ri_rs_input,&
                                                    set_ri_rs_gamma_ri_metric,&
@@ -111,6 +115,13 @@ MODULE ri_rs_api
              create_ao_matrix_in_phi_layout, exchange_interaction_in_ri_basis, &
              exchange_matrix_gamma, madelung_constant_3d, ri_2c_matrix_gamma
 
+   ! forces and stress of the Γ-only and molecular RI-RS exact exchange: derivatives on the grid
+   ! (Ξ, R, Φ̃), Γ^V and Γ^M of the interaction and the RI metric, the terms of ϕ, V, M and Z_lP,
+   ! the strain derivative of the factor m of the G = 0 term
+   PUBLIC :: exchange_energy_derivatives_gamma, exchange_interaction_forces_gamma, &
+             forces_from_ao_values_on_grid, forces_stress_from_fit_coefficients_gamma, &
+             madelung_scale_strain_derivative, metric_and_interaction_adjoints
+
    ! three-centre integrals (μν|P) of all or selected atom triples
    PUBLIC :: build_3c_integral_block
 
@@ -160,8 +171,7 @@ MODULE ri_rs_api
              forces_stress_from_metric_and_coulomb, metric_and_coulomb_adjoints
 
    ! RI-RS grid and AUTO_RI basis of the first geometry of an MD or optimisation
-   PUBLIC :: auto_ri_basis_from_first_geometry, discard_auto_ri_basis_of_first_geometry, &
-             grid_and_auto_ri_from_first_geometry, store_auto_ri_basis_of_first_geometry, &
+   PUBLIC :: discard_auto_ri_basis_of_first_geometry, grid_and_auto_ri_from_first_geometry, &
              store_grid_and_auto_ri_of_first_geometry
 
 END MODULE ri_rs_api

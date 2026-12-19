@@ -47,7 +47,7 @@ MODULE gw_ri_rs_chi_sigma_kernels
    PRIVATE
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'gw_ri_rs_chi_sigma_kernels'
    PUBLIC :: get_mat_chi_Gamma_tau, compute_Sigma_x, compute_Sigma_c, compute_Sigma_c_static, &
-             sigma_mo_diag_type, sigma_mo_diag_at_k, sigma_mo_diag_release
+             sigma_mo_diag_type, sigma_mo_diag_at_k, sigma_mo_diag_release, build_G_ao
 
 ! **************************************************************************************************
 !> \brief MO diagonals of Σ^c at the band/DOS k-points (Γ-only RI-RS GW). Each dense

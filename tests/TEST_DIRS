@@ -35,6 +35,7 @@ QS/regtest-rtbse-linearized-restart                         libint
 QS/regtest-upf
 QS/regtest-rpa-realspace-kp                                 libint
 QS/regtest-rpa-realspace-gamma                              libint
+QS/regtest-rpa-realspace-gamma-forces                       libint
 QS/regtest-rtbse-linearized                                 libint
 QS/regtest-bse                                              libint
 QS/regtest-rtp-5
@@ -83,6 +84,8 @@ QS/regtest-gpw-5
 SE/regtest
 QS/regtest-kp-hfx-ri-rs                                     libint
 QS/regtest-hfx-ri-rs-gamma                                  libint
+QS/regtest-hfx-ri-rs-gamma-forces                           libint
+QS/regtest-hfx-ri-rs-gamma-stress                           libint
 QS/regtest-tddfpt-force-2                                   libint
 Fist/regtest-4
 QS/regtest-ot-1

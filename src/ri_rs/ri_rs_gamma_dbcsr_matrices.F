@@ -17,8 +17,8 @@ MODULE ri_rs_gamma_dbcsr_matrices
                                               pbc
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_add, dbcsr_copy, dbcsr_create, dbcsr_distribution_get, dbcsr_distribution_new, &
-        dbcsr_distribution_release, dbcsr_distribution_type, dbcsr_finalize, dbcsr_get_data_size, &
-        dbcsr_get_info, dbcsr_get_occupation, dbcsr_get_readonly_block_p, &
+        dbcsr_distribution_release, dbcsr_distribution_type, dbcsr_finalize, dbcsr_get_block_p, &
+        dbcsr_get_data_size, dbcsr_get_info, dbcsr_get_occupation, dbcsr_get_readonly_block_p, &
         dbcsr_iterator_blocks_left, dbcsr_iterator_next_block, dbcsr_iterator_readonly_start, &
         dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_multiply, &
         dbcsr_p_type, dbcsr_put_block, dbcsr_release, dbcsr_set, dbcsr_type, dbcsr_type_no_symmetry
@@ -1074,6 +1074,42 @@ CONTAINS
    END SUBROUTINE extract_grid_batch
 
 ! **************************************************************************************************
+!> \brief Adds a batch of grid row blocks made by extract_grid_batch back to its source matrix:
+!>        batch row block i is added to row block blk0+i-1 of mat_full. Both have the same
+!>        process grid and row/column owners (extract_grid_batch), so the addition is local; the
+!>        blocks must exist in mat_full.
+!> \param mat_batch batch of grid row blocks
+!> \param blk0 global index of the first row block of the batch
+!> \param mat_full matrix the batch was extracted from
+! **************************************************************************************************
+   SUBROUTINE add_grid_batch(mat_batch, blk0, mat_full)
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: mat_batch
+      INTEGER, INTENT(IN)                                :: blk0
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: mat_full
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'add_grid_batch'
+
+      INTEGER                                            :: handle, ib, jb
+      LOGICAL                                            :: found
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: blk, blk_full
+      TYPE(dbcsr_iterator_type)                          :: iter
+
+      CALL timeset(routineN, handle)
+
+      CALL dbcsr_iterator_start(iter, mat_batch)
+      DO WHILE (dbcsr_iterator_blocks_left(iter))
+         CALL dbcsr_iterator_next_block(iter, ib, jb, blk)
+         CALL dbcsr_get_block_p(mat_full, blk0 + ib - 1, jb, blk_full, found)
+         CPASSERT(found)
+         blk_full(:, :) = blk_full + blk
+      END DO
+      CALL dbcsr_iterator_stop(iter)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE add_grid_batch
+
+! **************************************************************************************************
 !> \brief Marks which column blocks of a DBCSR matrix carry at least one non-zero block anywhere
 !>        (global union). Used to restrict the inner index of the batch multiplies to the
 !>        AO/RI atoms that actually touch the batch (exact: dropped rows only meet zeros).
@@ -1319,10 +1355,19 @@ CONTAINS
 !> \param cache kept panels B_p (optional): the caller guarantees that L_B and M_B are those of
 !>        the calls that filled it; panels and eps are checked, a change empties it
 !> \param unit_nr output unit (optional, > 0 on the writing rank): kept B_p built again are reported
+!> \param mb_eq_ma M_B equals M_A (one M_A, L_B = L_A): B_p is a copy of the A panel (optional)
+!> \param M_half square operators M_h,i on the columns of L_out, one per M_A (optional, with
+!>        mat_half): the half-contracted products of the forces,
+!>          mat_half_i += H_i M_h,i,   H_i = scale (A_i,grid ∘ B_grid) L_out   (grid × L_out basis),
+!>        on the pattern of mat_half_i only
+!> \param mat_half grid × L_out-basis matrices with the layout of L_out, one per M_A, pre-created
+!>        with the pattern they get (optional); the products are added, two entries may point to
+!>        the same matrix
 ! **************************************************************************************************
    SUBROUTINE contract_grid_block_batches(L_A, M_A, L_B, M_B, L_out, mat_out, scale, eps, para_env, &
                                           pan_first, pan_last, lb_eq_la, lout_eq_la, zero_out, &
-                                          centroids, cutoff, grid_occupation, cell, cache, unit_nr)
+                                          centroids, cutoff, grid_occupation, cell, cache, unit_nr, &
+                                          mb_eq_ma, M_half, mat_half)
 
       TYPE(dbcsr_type), INTENT(INOUT), TARGET            :: L_A
       TYPE(dbcsr_type), DIMENSION(:), INTENT(INOUT)      :: M_A
@@ -1342,6 +1387,9 @@ CONTAINS
       TYPE(grid_panel_cache_type), INTENT(INOUT), &
          OPTIONAL                                        :: cache
       INTEGER, INTENT(IN), OPTIONAL                      :: unit_nr
+      LOGICAL, INTENT(IN), OPTIONAL                      :: mb_eq_ma
+      TYPE(dbcsr_p_type), DIMENSION(:), INTENT(IN), &
+         OPTIONAL                                        :: M_half, mat_half
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'contract_grid_block_batches'
 
@@ -1349,11 +1397,11 @@ CONTAINS
                                                             ipan, n_grid_total, n_rebuilt, &
                                                             ncols_pan, nrows_pan
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: gmap
-      LOGICAL                                            :: B_kept, have_LB_pan, kept_exists, &
-                                                            release_B, use_cutoff
+      LOGICAL                                            :: B_is_A, B_kept, have_LB_pan, &
+                                                            kept_exists, release_B, use_cutoff
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: grid_used, usedA, usedB
-      TYPE(dbcsr_type)                                   :: A_pan(2), LB_pan, LB_panC, MA_sub, &
-                                                            MB_sub, tmp2, tmpA, tmpB
+      TYPE(dbcsr_type)                                   :: A_pan(2), half_pan, LB_pan, LB_panC, &
+                                                            MA_sub, MB_sub, tmp2, tmpA, tmpB
       TYPE(dbcsr_type), POINTER                          :: B_pan, batch_out, RB_A, RB_B, RB_out
       TYPE(dbcsr_type), TARGET                           :: B_local, LA_near, LA_pan, LA_panC, &
                                                             LB_near, Lout_near, Lout_pan
@@ -1362,6 +1410,16 @@ CONTAINS
 
       CPASSERT(SIZE(M_A) >= 1 .AND. SIZE(M_A) <= 2)
       CPASSERT(SIZE(mat_out) == SIZE(M_A))
+      ! B_p = A_p: the same operand (χ-type contraction with M_A = M_B)
+      B_is_A = .FALSE.
+      IF (PRESENT(mb_eq_ma)) B_is_A = mb_eq_ma
+      IF (B_is_A) THEN
+         CPASSERT(lb_eq_la .AND. SIZE(M_A) == 1 .AND. .NOT. PRESENT(cache))
+      END IF
+      CPASSERT(PRESENT(M_half) .EQV. PRESENT(mat_half))
+      IF (PRESENT(mat_half)) THEN
+         CPASSERT(SIZE(M_half) == SIZE(M_A) .AND. SIZE(mat_half) == SIZE(M_A))
+      END IF
 
       use_cutoff = PRESENT(centroids) .AND. PRESENT(cutoff)
       IF (use_cutoff) use_cutoff = cutoff > 0.0_dp
@@ -1488,6 +1546,11 @@ CONTAINS
          release_B = .NOT. B_kept
          IF (B_kept) THEN
             B_pan => cache%panel(ipan)%matrix
+         ELSE IF (B_is_A) THEN
+            ! B_p = L_A,p M_A L_A,nearᵀ = A_p
+            B_pan => B_local
+            CALL dbcsr_create(B_pan, template=A_pan(1))
+            CALL dbcsr_copy(B_pan, A_pan(1))
          ELSE
             IF (PRESENT(cache)) THEN
                ALLOCATE (B_pan)
@@ -1542,6 +1605,16 @@ CONTAINS
             CALL create_product_matrix(A_pan(i_A), RB_out, 'N', tmp2)
             CALL dbcsr_multiply('N', 'N', 1.0_dp, A_pan(i_A), RB_out, 0.0_dp, tmp2, filter_eps=eps)
             CALL dbcsr_release(A_pan(i_A))
+
+            ! half-contracted product of the forces on the rows of the panel, tmp2 = H_i,p:
+            !    mat_half_i,p += H_i,p M_h,i   on the pattern of mat_half_i
+            IF (PRESENT(mat_half)) THEN
+               CALL extract_grid_batch(mat_half(i_A)%matrix, blk0, blk1, half_pan)
+               CALL dbcsr_multiply('N', 'N', 1.0_dp, tmp2, M_half(i_A)%matrix, 0.0_dp, half_pan, &
+                                   retain_sparsity=.TRUE.)
+               CALL add_grid_batch(half_pan, blk0, mat_half(i_A)%matrix)
+               CALL dbcsr_release(half_pan)
+            END IF
 
             ! mat_out += L_out_pan^T * tmp2.
             CALL dbcsr_multiply('T', 'N', 1.0_dp, batch_out, tmp2, 1.0_dp, mat_out(i_A)%matrix, filter_eps=eps)

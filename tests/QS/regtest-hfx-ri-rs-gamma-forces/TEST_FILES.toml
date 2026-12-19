@@ -1,0 +1,47 @@
+# Nuclear forces of the Hartree-Fock exchange with RI-RS without k-points (DFT%XC%HF%RI_RS without
+# DFT%KPOINTS), default RI_RS settings. For every input the forces agree with the Richardson extrapolation
+# of the central differences of the energy (RUN_TYPE DEBUG of the same input, DX 1e-3 and 5e-4 bohr)
+# to the accuracy given below (Ha/bohr, all components).
+# 01: HF H2O, Coulomb; 2e-7.
+"01_RIRS_HF_H2O_0D_COULOMB_forces.inp"             = [
+  {matcher = "M011", tol = 1e-8, ref = -16.910635714848169},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -2.16639139E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = 5.29584126E-04}
+]
+# 02: PBE0-like H2O cation, UKS, MIX_CL; 2e-8.
+"02_RIRS_PBE0_H2O_cation_0D_UKS_MIX_CL_forces.inp" = [
+  {matcher = "M011", tol = 1e-8, ref = -16.158565020537644},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 6.28878566E-04},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = 4.06457532E-03}
+]
+# 03: HF 1D H2O chain, SHORTRANGE; 3e-8.
+"03_RIRS_HF_H2O_1D_SHORTRANGE_forces.inp"          = [
+  {matcher = "M011", tol = 1e-8, ref = -15.555121356128126},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -6.92498067E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = 1.17535555E-03}
+]
+# 04: HF 2D H2O layer, SHORTRANGE, AUTO_RI (integrals of the reference RI basis); 3e-8.
+"04_RIRS_HF_H2O_2D_SHORTRANGE_AUTO_RI_forces.inp"  = [
+  {matcher = "M011", tol = 1e-8, ref = -15.553559361713036},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -6.88663732E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -3.51549924E-04}
+]
+# 05: HF 3D He crystal, Coulomb (Ewald sum and Madelung term); 7e-9.
+"05_RIRS_HF_He_3D_COULOMB_forces.inp"              = [
+  {matcher = "M011", tol = 1e-8, ref = -5.792518539093026},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.76891088E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -6.55915156E-03}
+]
+# 06: hybrid 3D OH, UKS, MIX_CL (Ewald sum of the Coulomb and the long-range part); 8e-8.
+"06_RIRS_PBE0_OH_3D_UKS_MIX_CL_forces.inp"         = [
+  {matcher = "M011", tol = 1e-8, ref = -15.953663817535698},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -2.64608254E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = 2.44265368E-03}
+]
+# 07: PBE0-like H2O, ADMM and AUTO_RI; 7e-8.
+"07_RIRS_PBE0_H2O_0D_ADMM_AUTO_RI_forces.inp"      = [
+  {matcher = "M011", tol = 1e-8, ref = -17.208099913744981},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = -2.20299879E-03},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = 1.17811692E-03}
+]
+#EOF
