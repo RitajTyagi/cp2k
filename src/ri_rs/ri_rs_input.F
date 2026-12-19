@@ -7,10 +7,12 @@
 
 ! **************************************************************************************************
 !> \brief Input of the real-space resolution of the identity (RI-RS) and the defaults of the
-!>        periodic RI-RS with k-points, shared by GW, RPA and Hartree-Fock exchange
+!>        periodic RI-RS with k-points and of the RI metric without k-points, shared by GW, RPA
+!>        and Hartree-Fock exchange
 ! **************************************************************************************************
 MODULE ri_rs_input
    USE input_constants,                 ONLY: do_potential_short,&
+                                              do_potential_truncated,&
                                               ri_rs_d_lP_analytic,&
                                               ri_rs_d_lP_numeric
    USE input_section_types,             ONLY: section_vals_get,&
@@ -30,7 +32,7 @@ MODULE ri_rs_input
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_input'
 
-   PUBLIC :: read_ri_rs_input, set_ri_rs_kp_defaults
+   PUBLIC :: read_ri_rs_input, set_ri_rs_gamma_ri_metric, set_ri_rs_kp_defaults
 
 CONTAINS
 
@@ -66,6 +68,38 @@ CONTAINS
       IF (.NOT. do_gw) ri_rs%ao_radius_factor = 1.0E-2_dp
 
    END SUBROUTINE set_ri_rs_kp_defaults
+
+! **************************************************************************************************
+!> \brief RI metric without k-points (Γ-only and molecular RI-RS GW, RPA and Hartree-Fock
+!>        exchange): erfc(ω r)/r, v(k) = 4 π (1 - exp(-k²/4ω²))/k², for a periodic cell, with
+!>        ω = 0.8 bohr^-1 if RI_CUTOFF_ATTENUATION is not positive and the range where v drops
+!>        below 1.0E-10 (screening); θ(R_c − r)/r, v(k) = 4 π (1 - cos kR_c)/k², for a molecule,
+!>        R_c = CUTOFF_RADIUS_RI read by the caller.
+!> \param ri_metric RI metric, RI_CUTOFF_ATTENUATION read into omega (periodic) or
+!>        CUTOFF_RADIUS_RI into cutoff_radius (molecule)
+!> \param periodic erfc RI metric of a periodic cell, else the truncated Coulomb RI metric
+! **************************************************************************************************
+   SUBROUTINE set_ri_rs_gamma_ri_metric(ri_metric, periodic)
+      TYPE(coulomb_operator_type), INTENT(INOUT)         :: ri_metric
+      LOGICAL, INTENT(IN)                                :: periodic
+
+      REAL(KIND=dp), PARAMETER :: default_omega_ri_metric = 0.8_dp, &
+         eps_ri_metric_range = 1.0E-10_dp
+
+      ! default_omega_ri_metric: attenuation ω (bohr^-1) of the erfc RI metric if none is given;
+      ! eps_ri_metric_range: value of erfc(ω r)/r at the range of the metric
+      IF (periodic) THEN
+         IF (.NOT. (ri_metric%omega > 0.0_dp)) ri_metric%omega = default_omega_ri_metric
+         ri_metric%potential_type = do_potential_short
+         CALL erfc_cutoff(eps_ri_metric_range, ri_metric%omega, ri_metric%cutoff_radius)
+         ri_metric%filename = ""
+      ELSE
+         ri_metric%potential_type = do_potential_truncated
+         ri_metric%filename = "t_c_g.dat"
+         ri_metric%omega = 0.0_dp
+      END IF
+
+   END SUBROUTINE set_ri_rs_gamma_ri_metric
 
 ! **************************************************************************************************
 !> \brief Reads the input section RI_RS and its subsection GRID_OPTIMIZATION.

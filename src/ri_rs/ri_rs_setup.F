@@ -88,7 +88,7 @@ CONTAINS
 !>        ri_rs_set_basis_and_parallel_environment.
 !>        The settings of the build are those stored in ri_rs by the caller: eps_filter (filter
 !>        threshold of ϕ_μ(r_l) and Z_lP), restart_prefix and write_Z_lP_restart (Z_lP restart file
-!>        <restart_prefix>Z_lP.matrix) and cutoff_radius_w0 (a positive value builds the grid-block
+!>        <restart_prefix>Z_lP.matrix, read if ri_rs%Z_lP_exists) and cutoff_radius_w0 (a positive value builds the grid-block
 !>        centroids that a cut of grid-block pairs needs, e.g. the W0 cut of RT-BSE).
 !> \param qs_env electronic-structure environment
 !> \param ri_rs RI-RS settings, geometry and owned output matrices
@@ -170,7 +170,8 @@ CONTAINS
 !>        6.  Z_lP   = d_l Z'_lP                        (undo the conditioning)
 !>
 !>        With AUTO_RI, the optimized functions of atom P are φ_p = Σ_{P∈A} U_Pp φ_P, so step 4
-!>        uses the reference functions of P and d_lp = Σ_P d_lP U_Pp.
+!>        uses the reference functions of P and d_lp = Σ_P d_lP U_Pp; with translation orbits the
+!>        fit is solved for the reference functions and contracted afterwards, Z_lp = Σ_P Z_lP U_Pp.
 !>
 !>        See Duchemin and Blase, arXiv:1902.00066, Sec. II.3 for the least-squares construction
 !>        and balancing, and solve_Z_lP_of_cluster for the common floor and regularization convention.
@@ -185,7 +186,10 @@ CONTAINS
 !>        rank's memory, with ScaLAPACK (pdpotrf/pdpotrs) over rank subgroups of size G.
 !>        The solved Z columns are scattered into the sparse global mat_Z_lP, whose blocks are
 !>        then moved to their owner ranks (place_blocks_on_owners).
-!>        If a Z_lP restart file exists, it is read instead and the solve is skipped entirely.
+!>        If a Z_lP restart file exists (ri_rs%Z_lP_exists; never set for the RI-RS RPA and HFX), it
+!>        is read instead and the solve is skipped, except with AUTO_RI: the file does not record
+!>        the contraction U_Pp, so Z_lP is fitted again. A file whose grid or RI blocks differ
+!>        from those of this run aborts the run.
 !> \param qs_env ...
 !> \param ri_rs RI-RS settings, geometry and fitting statistics
 !> \param auto_ri AUTO_RI basis
@@ -223,9 +227,11 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:) :: ao_atoms, ao_col_start, big_list, local_grid_idx, &
          my_atoms_A, my_atoms_B, n_local_grid_atom, ref_blk_sizes, row_offset, small_list
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: trans_images
-      INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: col_dist_ri, r_blk_sizes, ri_blk_sizes, &
-                                                            row_dist_grid
-      LOGICAL                                            :: do_scatter, use_dist
+      INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: col_dist_ri, r_blk_sizes, &
+                                                            r_blk_sizes_read, ri_blk_sizes, &
+                                                            ri_blk_sizes_read, row_dist_grid
+      LOGICAL                                            :: do_scatter, fit_ref, same_blocks, &
+                                                            use_dist
       LOGICAL, ALLOCATABLE                               :: ao_nonzero(:, :), fit_atom(:)
       REAL(KIND=dp)                                      :: cutoff_ri, item_start_time, r_c, t1, &
                                                             t_fit_max, t_fit_mean, t_fit_rank
@@ -281,10 +287,24 @@ CONTAINS
       CALL dbcsr_distribution_new(dist_Z, template=dist_phi, &
                                   row_dist=row_dist_grid, col_dist=col_dist_ri)
 
-      IF (ri_rs%Z_lP_exists) THEN
+      ! Z_lP of a restart file: not with AUTO_RI, whose contraction U_Pp the file does not record
+      ! (a file of another AUTO_RI%RI_AO_RATIO can have the same blocks)
+      IF (ri_rs%Z_lP_exists .AND. .NOT. auto_ri%enabled) THEN
          CALL dbcsr_binary_read(filepath=TRIM(restart_prefix)//"Z_lP.matrix", &
                                 distribution=dist_Z, &
                                 matrix_new=mat_Z_lP)
+         ! the file must have the grid blocks (rows) and the RI atom blocks (columns) of this run;
+         ! another number of blocks already stops dbcsr_binary_read (blocking vs. distribution)
+         CALL dbcsr_get_info(mat_Z_lP, row_blk_size=r_blk_sizes_read, col_blk_size=ri_blk_sizes_read)
+         same_blocks = SIZE(r_blk_sizes_read) == SIZE(r_blk_sizes) .AND. &
+                       SIZE(ri_blk_sizes_read) == SIZE(ri_blk_sizes)
+         IF (same_blocks) same_blocks = ALL(r_blk_sizes_read == r_blk_sizes) .AND. &
+                                        ALL(ri_blk_sizes_read == ri_blk_sizes)
+         IF (.NOT. same_blocks) THEN
+            CALL cp_abort(__LOCATION__, "The restart file "//TRIM(restart_prefix)// &
+                          "Z_lP.matrix does not belong to this calculation (basis, grid or "// &
+                          "geometry changed); delete it")
+         END IF
          IF (ri_rs%unit_nr > 0) THEN
             WRITE (ri_rs%unit_nr, '(T2,A,T57,A,F7.1,A)') &
                'Read Z_lP from file ', ' Execution time', m_walltime() - t1, ' s'
@@ -329,16 +349,20 @@ CONTAINS
          !    find_translation_equivalent_atoms), so the fit of an image is the fit of its representative
          !    rep = min_t B(rep,t) with the grid rows mapped (copy_Z_lP_to_images):
          !       Z_{l',B(rep,t)} = Z_{l,rep},  l' = l - first_row(C) + first_row(B(C,t)),
-         !    with C the atom of grid row l. Only representatives are fitted. AUTO_RI contracts
-         !    the RI functions of every atom separately and therefore fits every atom.
+         !    with C the atom of grid row l. Only representatives are fitted.
+         !    AUTO_RI: the fit is linear in d_lP and D'_ll' does not depend on U_Pp, so the
+         !    representative is fitted for its reference functions P, Z^ref_lP = D'⁻¹ d_lP, and every
+         !    atom of the orbit contracts the mapped fit with its own U_Pp,
+         !       Z_{l',p}(B) = Σ_P Z^ref_{l,P}(rep) U^B_Pp,   B = B(rep,t).
          ! =========================================================================
-         IF (periodic_images .AND. .NOT. auto_ri%enabled) THEN
+         IF (periodic_images) THEN
             CALL translation_equivalent_atom_images(ri_rs, trans_images)
          ELSE
             ALLOCATE (trans_images(natom, 1))
             trans_images(:, 1) = [(iatom, iatom=1, natom)]
          END IF
          n_trans = SIZE(trans_images, 2)
+         fit_ref = auto_ri%enabled .AND. n_trans > 1
          ALLOCATE (fit_atom(natom))
          DO iatom = 1, natom
             fit_atom(iatom) = MINVAL(trans_images(iatom, :)) == iatom
@@ -420,8 +444,10 @@ CONTAINS
                END IF
 
                n_loc_ri = ri_blk_sizes(atom_P)
-               IF (n_loc_ri == 0) CYCLE
                n_ref_ri = ref_blk_sizes(atom_P)
+               ! fit_ref: the images of atom_P can have optimized functions where atom_P has none
+               IF (n_loc_ri == 0 .AND. .NOT. fit_ref) CYCLE
+               IF (n_ref_ri == 0) CYCLE
                cutoff_ri = cutoff_ri_per_atom(atom_P)
 
                ! ---------------------------------------------------------------------
@@ -450,7 +476,8 @@ CONTAINS
                IF (use_dist) THEN
                   CALL para_env_sub%sum(d_lp_local)
                END IF
-               IF (auto_ri%enabled) THEN
+               ! AUTO_RI without translation orbits: d_lp = Σ_P d_lP U_Pp before the solve
+               IF (auto_ri%enabled .AND. .NOT. fit_ref) THEN
                   CALL auto_ri_contraction_of_atom(auto_ri, atom_P, U_Pp)
                   ALLOCATE (d_lp_opt(n_local_grid, n_loc_ri))
                   CALL dgemm('N', 'N', n_local_grid, n_loc_ri, n_ref_ri, 1.0_dp, d_lp_local, &
@@ -475,9 +502,23 @@ CONTAINS
                do_scatter = .TRUE.
                IF (use_dist) do_scatter = (para_env_sub%mepos == 0)
                IF (do_scatter) THEN
-                  CALL store_Z_lP_columns(z_lp_buf, d_lp_local, local_grid_idx, n_local_grid, &
-                                          n_loc_ri, atom_P, r_blk_sizes, row_offset, &
-                                          eps_filter)
+                  IF (fit_ref) THEN
+                     ! Z_lp = Σ_P Z^ref_lP U_Pp of atom_P; the kept fit is Z^ref
+                     IF (n_loc_ri > 0) THEN
+                        CALL auto_ri_contraction_of_atom(auto_ri, atom_P, U_Pp)
+                        ALLOCATE (d_lp_opt(n_local_grid, n_loc_ri))
+                        CALL dgemm('N', 'N', n_local_grid, n_loc_ri, n_ref_ri, 1.0_dp, d_lp_local, &
+                                   n_local_grid, U_Pp, n_ref_ri, 0.0_dp, d_lp_opt, n_local_grid)
+                        CALL store_Z_lP_columns(z_lp_buf, d_lp_opt, local_grid_idx, n_local_grid, &
+                                                n_loc_ri, atom_P, r_blk_sizes, row_offset, &
+                                                eps_filter)
+                        DEALLOCATE (U_Pp, d_lp_opt)
+                     END IF
+                  ELSE
+                     CALL store_Z_lP_columns(z_lp_buf, d_lp_local, local_grid_idx, n_local_grid, &
+                                             n_loc_ri, atom_P, r_blk_sizes, row_offset, &
+                                             eps_filter)
+                  END IF
                   IF (n_trans > 1) THEN
                      n_fits = n_fits + 1
                      fits(n_fits)%atom = atom_P
@@ -512,8 +553,8 @@ CONTAINS
          CALL three_centre_context_release(ctx_3c)
 
          IF (n_trans > 1) THEN
-            CALL copy_Z_lP_to_images(ri_rs, eps_filter, z_lp_buf, fits, n_fits, trans_images, ri_blk_sizes, &
-                                     r_blk_sizes, row_offset)
+            CALL copy_Z_lP_to_images(ri_rs, auto_ri, eps_filter, z_lp_buf, fits, n_fits, trans_images, &
+                                     ref_blk_sizes, ri_blk_sizes, r_blk_sizes, row_offset)
          END IF
          DEALLOCATE (fits, fit_atom, trans_images)
 
@@ -580,35 +621,41 @@ CONTAINS
 !> \brief Copies the Z_lP fits of the translation-orbit representatives to their images,
 !>          Z_{l',B(rep,t)} = Z_{l,rep},   l' = l - first_row(C) + first_row(B(C,t)),
 !>        with C the atom of grid row l, first_row(C) its first grid row and B(C,t) = trans_images(C,t).
+!>        With AUTO_RI the fits are those of the reference functions P and every image contracts
+!>        them with its own U_Pp,  Z_{l',p}(B) = Σ_P Z^ref_{l,P}(rep) U^B_Pp.
 !> \param ri_rs RI-RS grid layout, ranks and output unit
+!> \param auto_ri AUTO_RI basis
 !> \param eps_filter filter threshold of Z_lP
 !> \param z_lp_buf local block buffer
 !> \param fits fits held by this rank
 !> \param n_fits number of fits held by this rank
 !> \param trans_images atom maps of the translations; column 1 is the identity
-!> \param ri_blk_sizes ...
+!> \param fit_blk_sizes number of columns of the fit of every atom (reference functions with AUTO_RI)
+!> \param ri_blk_sizes number of RI functions of every atom in mat_Z_lP
 !> \param r_blk_sizes ...
 !> \param row_offset ...
 ! **************************************************************************************************
-   SUBROUTINE copy_Z_lP_to_images(ri_rs, eps_filter, z_lp_buf, fits, n_fits, trans_images, ri_blk_sizes, &
-                                  r_blk_sizes, row_offset)
+   SUBROUTINE copy_Z_lP_to_images(ri_rs, auto_ri, eps_filter, z_lp_buf, fits, n_fits, trans_images, &
+                                  fit_blk_sizes, ri_blk_sizes, r_blk_sizes, row_offset)
 
       TYPE(ri_rs_env), INTENT(IN)                        :: ri_rs
+      TYPE(auto_ri_type), INTENT(IN)                     :: auto_ri
       REAL(KIND=dp), INTENT(IN)                          :: eps_filter
       TYPE(z_lp_block_buffer_type), INTENT(INOUT)        :: z_lp_buf
       TYPE(z_lp_fit_type), DIMENSION(:), INTENT(IN)      :: fits
       INTEGER, INTENT(IN)                                :: n_fits
       INTEGER, DIMENSION(:, :), INTENT(IN)               :: trans_images
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: ri_blk_sizes, r_blk_sizes, row_offset
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: fit_blk_sizes, ri_blk_sizes, &
+                                                            r_blk_sizes, row_offset
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'copy_Z_lP_to_images'
 
-      INTEGER                                            :: atom_C, handle, i, i_fit, i_task, iatom, &
-                                                            ilayout, it, j, n_loc, n_ri, natom, &
-                                                            owner_rank, rep
+      INTEGER                                            :: atom_B, atom_C, handle, i, i_fit, &
+                                                            i_task, iatom, ilayout, it, j, n_fit, &
+                                                            n_loc, n_ri, natom, owner_rank, rep
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_row, first_row, grid_idx, &
                                                             image_idx, owner, perm
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: Z, Z_image
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: U_Pp, Z, Z_image, Z_opt
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
@@ -637,7 +684,7 @@ CONTAINS
       DO rep = 1, natom
          owner_rank = owner(rep)
          IF (owner_rank < 0) CYCLE
-         n_ri = ri_blk_sizes(rep)
+         n_fit = fit_blk_sizes(rep)
          i_fit = 0
          n_loc = 0
          IF (owner_rank == para_env%mepos) THEN
@@ -647,7 +694,7 @@ CONTAINS
             n_loc = SIZE(fits(i_fit)%grid_idx)
          END IF
          CALL para_env%bcast(n_loc, owner_rank)
-         ALLOCATE (grid_idx(n_loc), Z(n_loc, n_ri))
+         ALLOCATE (grid_idx(n_loc), Z(n_loc, n_fit))
          IF (owner_rank == para_env%mepos) THEN
             grid_idx(:) = fits(i_fit)%grid_idx
             Z(:, :) = fits(i_fit)%Z
@@ -655,21 +702,36 @@ CONTAINS
          CALL para_env%bcast(grid_idx, owner_rank)
          CALL para_env%bcast(Z, owner_rank)
 
-         ALLOCATE (image_idx(n_loc), perm(n_loc), Z_image(n_loc, n_ri))
+         ALLOCATE (image_idx(n_loc), perm(n_loc), Z_image(n_loc, n_fit))
          DO it = 2, SIZE(trans_images, 2)
             i_task = i_task + 1
             IF (MOD(i_task - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+            atom_B = trans_images(rep, it)
+            n_ri = ri_blk_sizes(atom_B)
+            IF (n_ri == 0) CYCLE
             DO i = 1, n_loc
                atom_C = atom_of_row(grid_idx(i))
                image_idx(i) = grid_idx(i) - first_row(atom_C) + first_row(trans_images(atom_C, it))
             END DO
             ! store_Z_lP_columns walks the rows in ascending order
             CALL sort(image_idx, n_loc, perm)
-            DO j = 1, n_ri
+            DO j = 1, n_fit
                Z_image(:, j) = Z(perm, j)
             END DO
-            CALL store_Z_lP_columns(z_lp_buf, Z_image, image_idx, n_loc, n_ri, trans_images(rep, it), &
-                                    r_blk_sizes, row_offset, eps_filter)
+            IF (auto_ri%enabled) THEN
+               ! Z_{l',p}(B) = Σ_P Z^ref_{l',P} U^B_Pp; B has the kind and reference functions of rep
+               CALL auto_ri_contraction_of_atom(auto_ri, atom_B, U_Pp)
+               CPASSERT(SIZE(U_Pp, 1) == n_fit .AND. SIZE(U_Pp, 2) == n_ri)
+               ALLOCATE (Z_opt(n_loc, n_ri))
+               CALL dgemm('N', 'N', n_loc, n_ri, n_fit, 1.0_dp, Z_image, n_loc, U_Pp, n_fit, &
+                          0.0_dp, Z_opt, n_loc)
+               CALL store_Z_lP_columns(z_lp_buf, Z_opt, image_idx, n_loc, n_ri, atom_B, &
+                                       r_blk_sizes, row_offset, eps_filter)
+               DEALLOCATE (U_Pp, Z_opt)
+            ELSE
+               CALL store_Z_lP_columns(z_lp_buf, Z_image, image_idx, n_loc, n_ri, atom_B, &
+                                       r_blk_sizes, row_offset, eps_filter)
+            END IF
          END DO
          DEALLOCATE (grid_idx, Z, image_idx, perm, Z_image)
       END DO

@@ -13,4 +13,26 @@
 # minimum image along the normal; the same gap as the bilayer placed inside the cell.
 "03_RIRS_G0W0_PBE_2D_Gamma_H2_bilayer_boundary.inp" = [{matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 18.617}]
 
+# AUTO_RI: atom-local contractions of the automatic reference pool (no RI_AUX given) for chi, W and Sigma.
+# 2D GPW slab (../regtest-gw-realspace/10_RIRS_G0W0_PBE_2D_Gamma_H2_GPW.inp).
+"04_RIRS_G0W0_PBE_2D_Gamma_H2_GPW_AUTO_RI.inp"  = [
+  {matcher = "Auto_RI_Size", tol = 1e-12, ref = 32},
+  {matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 19.353}
+]
+# 3D cell (../regtest-gw-realspace/12_RIRS_G0W0_PBE_Gamma_CH4.inp): isotropic cell, the 3D tail operator of
+# the Gamma-point correction in the contracted basis.
+"05_RIRS_G0W0_PBE_3D_Gamma_CH4_AUTO_RI.inp"     = [
+  {matcher = "Auto_RI_Size", tol = 1e-12, ref = 30},
+  {matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 34.278}
+]
+# 1D wire (../regtest-gw-realspace/19_RIRS_G0W0_PBE_1D_Gamma_H2_GPW.inp, mixing ALPHA 0.5).
+"06_RIRS_G0W0_PBE_1D_Gamma_H2_GPW_AUTO_RI.inp"  = [
+  {matcher = "Auto_RI_Size", tol = 1e-12, ref = 24},
+  {matcher = "E_G0W0_direct_gap", tol = 1e-03, ref = 21.619}
+]
+# evGW0 with UKS on a GPW slab (02 with AUTO_RI).
+"07_RIRS_EVGW0_PBE_2D_Gamma_H2_UKS_AUTO_RI.inp" = [
+  {matcher = "Auto_RI_Size", tol = 1e-12, ref = 32},
+  {matcher = "E_evGW0_direct_gap", tol = 1e-03, ref = 19.379}
+]
 #EOF

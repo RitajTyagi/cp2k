@@ -32,14 +32,9 @@ MODULE gw_utils_compute_V_and_W
    USE cp_fm_cholesky,                  ONLY: cp_fm_cholesky_decompose
    USE cp_fm_diag,                      ONLY: cp_fm_power
    USE cp_fm_redistribution,            ONLY: cp_fm_to_replicated_array
-   USE cp_fm_types,                     ONLY: cp_fm_create,&
-                                              cp_fm_get_info,&
-                                              cp_fm_read_unformatted,&
-                                              cp_fm_release,&
-                                              cp_fm_set_all,&
-                                              cp_fm_to_fm,&
-                                              cp_fm_type,&
-                                              cp_fm_write_unformatted
+   USE cp_fm_types,                     ONLY: &
+        cp_fm_create, cp_fm_get_diag, cp_fm_get_info, cp_fm_read_unformatted, cp_fm_release, &
+        cp_fm_set_all, cp_fm_to_fm, cp_fm_type, cp_fm_write_unformatted
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_type
    USE cp_output_handling,              ONLY: cp_p_file,&
@@ -83,6 +78,8 @@ MODULE gw_utils_compute_V_and_W
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'gw_utils_compute_V_and_W'
    PUBLIC :: compute_W, &
              compute_W_freq_zero, &
+             compute_coulomb_factors, &
+             dielectric_matrix_cholesky, &
              get_W_MIC, &
              compute_W_MIC_freq_zero_Gamma, &
              fm_read, &
@@ -245,9 +242,9 @@ CONTAINS
       END IF
 
       ! 3. Restart files W_f(iτ_i), including the Γ-point correction of W (not the AO head of a
-      !    GPW slab), when the print key asks for them; not for the molecular RI-RS GW, which never
-      !    reads them back
-      IF (bs_env%gw_implementation /= ri_rs_non_periodic) THEN
+      !    GPW slab), when the print key asks for them; not for the molecular RI-RS GW and not
+      !    with AUTO_RI, which never read them back (check_for_restart_files)
+      IF (bs_env%gw_implementation /= ri_rs_non_periodic .AND. .NOT. bs_env%auto_ri%enabled) THEN
          DO i_t = 1, bs_env%num_time_freq_points
             CALL fm_write(fm_W_time(i_t), i_t, restart_matrix_name(bs_env, W_time_name), qs_env)
          END DO
@@ -407,15 +404,10 @@ CONTAINS
 
       n_RI = bs_env%n_RI
 
-      ! ε(iω) = Id + Aᵀ χ(iω) A
-      CALL parallel_gemm('N', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_X, fm_A, &
-                         0.0_dp, bs_env%fm_chi_Gamma_freq)
-      CALL parallel_gemm('T', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_A, bs_env%fm_chi_Gamma_freq, &
-                         0.0_dp, bs_env%fm_W_MIC_freq)
-      CALL cp_fm_add_on_diag(bs_env%fm_W_MIC_freq, 1.0_dp)
-
-      ! ε = Uᵀ U (upper triangle of ε); χ(Γ) is positive semidefinite, so ε ≥ Id
-      CALL cp_fm_cholesky_decompose(bs_env%fm_W_MIC_freq, info_out=info)
+      ! ε(iω) = Id + Aᵀ χ(iω) A = Uᵀ U (upper triangle of ε); χ(Γ) is positive semidefinite,
+      ! so ε ≥ Id
+      CALL dielectric_matrix_cholesky(fm_X, fm_A, bs_env%fm_chi_Gamma_freq, bs_env%fm_W_MIC_freq, &
+                                      info)
       CPASSERT(info == 0)
 
       ! Z = U⁻ᵀ Aᵀ, so that Zᵀ Z = A ε⁻¹ Aᵀ
@@ -768,29 +760,16 @@ CONTAINS
       CALL cp_fm_create(fm_work, fm_chi_freq_j%matrix_struct)
 
       ! -----------------------------------------------------------------------
-      ! 1. ε(iω_j) = Id + A^T χ(iω_j) A, where A = M^-1 B^T and V = B^T B.
+      ! 1. ε(iω_j) = Id + A^T χ(iω_j) A, where A = M^-1 B^T and V = B^T B, symmetrized against
+      !    GEMM noise, kept in fm_work (a failed Cholesky decomposition overwrites it) and
+      !    factorized as ε = U^T U.
       ! -----------------------------------------------------------------------
-      ! work = χ(iω_j) A
-      CALL parallel_gemm('N', 'N', n_RI, n_RI, n_RI, 1.0_dp, &
-                         fm_chi_freq_j, fm_Minv_coulomb_factor, 0.0_dp, fm_work)
-
-      ! eps_work = A^T work
-      CALL parallel_gemm('T', 'N', n_RI, n_RI, n_RI, 1.0_dp, &
-                         fm_Minv_coulomb_factor, fm_work, 0.0_dp, fm_eps_freq_j)
-
-      ! Add the identity without changing the sign convention of χ.
-      CALL cp_fm_add_on_diag(fm_eps_freq_j, 1.0_dp)
-
-      ! Force perfect symmetry before Cholesky to avoid info != 0 due to GEMM noise
-      CALL cp_fm_uplo_to_full(fm_eps_freq_j, fm_work)
+      CALL dielectric_matrix_cholesky(fm_chi_freq_j, fm_Minv_coulomb_factor, fm_work, &
+                                      fm_eps_freq_j, info, symmetrize=.TRUE., keep_eps_in_work=.TRUE.)
 
       ! -----------------------------------------------------------------------
       ! 2. W(iω_j) = A (ε^-1(iω_j) - Id) A^T = Z Z^T - A A^T.
       ! -----------------------------------------------------------------------
-
-      ! Preserve ε because a failed Cholesky decomposition overwrites it.
-      CALL cp_fm_to_fm(fm_eps_freq_j, fm_work)
-      CALL cp_fm_cholesky_decompose(fm_eps_freq_j, info_out=info)
       IF (info == 0) THEN
          ! Z = A U^-1, so Z Z^T = A ε^-1 A^T. No explicit inverse is needed.
          CALL cp_fm_to_fm(fm_Minv_coulomb_factor, fm_work)
@@ -818,6 +797,63 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE compute_fm_W_freq
+
+! **************************************************************************************************
+!> \brief Dielectric matrix in the RI basis at one imaginary frequency and its Cholesky factor,
+!>        shared by GW (W from U) and RPA (ln det ε):
+!>
+!>          ε = Id + Aᵀ χ A = Uᵀ U   (A = M⁻¹ Bᵀ, Bᵀ B = V; U upper triangular),
+!>          Tr[ln ε − ε + Id] = Σ_P [2 ln U_PP − ε_PP + 1]   (rpa_integrand, ε_PP before Cholesky).
+!> \param fm_chi χ_PQ(iω)
+!> \param fm_A A = M⁻¹ Bᵀ
+!> \param fm_work work matrix (χ A); with keep_eps_in_work it holds ε on exit
+!> \param fm_eps on exit U in the upper triangle if info = 0, otherwise overwritten
+!> \param info info of the Cholesky decomposition
+!> \param symmetrize copy the upper triangle of ε to the lower one before the factorization
+!> \param keep_eps_in_work copy ε to fm_work before the factorization
+!> \param rpa_integrand Σ_P [2 ln U_PP − ε_PP + 1]; zero if the factorization fails
+! **************************************************************************************************
+   SUBROUTINE dielectric_matrix_cholesky(fm_chi, fm_A, fm_work, fm_eps, info, symmetrize, &
+                                         keep_eps_in_work, rpa_integrand)
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_chi, fm_A, fm_work, fm_eps
+      INTEGER, INTENT(OUT)                               :: info
+      LOGICAL, INTENT(IN), OPTIONAL                      :: symmetrize, keep_eps_in_work
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: rpa_integrand
+
+      INTEGER                                            :: n_RI
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: diag_eps, diag_U
+
+      CALL cp_fm_get_info(fm_A, nrow_global=n_RI)
+
+      ! ε = Id + Aᵀ (χ A)
+      CALL parallel_gemm('N', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_chi, fm_A, 0.0_dp, fm_work)
+      CALL parallel_gemm('T', 'N', n_RI, n_RI, n_RI, 1.0_dp, fm_A, fm_work, 0.0_dp, fm_eps)
+      CALL cp_fm_add_on_diag(fm_eps, 1.0_dp)
+
+      IF (PRESENT(symmetrize)) THEN
+         IF (symmetrize) CALL cp_fm_uplo_to_full(fm_eps, fm_work)
+      END IF
+      IF (PRESENT(keep_eps_in_work)) THEN
+         IF (keep_eps_in_work) CALL cp_fm_to_fm(fm_eps, fm_work)
+      END IF
+      IF (PRESENT(rpa_integrand)) THEN
+         ALLOCATE (diag_eps(n_RI), diag_U(n_RI))
+         CALL cp_fm_get_diag(fm_eps, diag_eps)
+      END IF
+
+      ! ε = Uᵀ U
+      CALL cp_fm_cholesky_decompose(fm_eps, info_out=info)
+
+      IF (PRESENT(rpa_integrand)) THEN
+         rpa_integrand = 0.0_dp
+         IF (info == 0) THEN
+            CALL cp_fm_get_diag(fm_eps, diag_U)
+            rpa_integrand = SUM(2.0_dp*LOG(diag_U) - diag_eps + 1.0_dp)
+         END IF
+         DEALLOCATE (diag_eps, diag_U)
+      END IF
+
+   END SUBROUTINE dielectric_matrix_cholesky
 
 ! **************************************************************************************************
 !> \brief ...
