@@ -80,13 +80,13 @@ MODULE ri_rs_grid_optimization
    PUBLIC :: optimize_ri_rs_grid, select_ri_rs_grid_by_cholesky, rs_ao_ratio_of_kind, &
              translation_equivalent_atom_images, ri_rs_fit_error_and_grid_gradient, &
              solve_Z_lP_of_cluster, store_Z_lP_columns, scatter_Z_lP_blocks, &
-             z_lp_block_buffer_type
+             z_lp_block_buffer_type, jacobi_floor
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_grid_optimization'
 
    ! Share of the available memory (in GB of 1.0E9 bytes) for the cluster integrals.
    REAL(KIND=dp), PARAMETER :: integral_memory_share = 0.8_dp, bytes_per_GB = 1.0E9_dp
-   REAL(KIND=dp), PARAMETER, PRIVATE :: jacobi_floor = 1.0E-16_dp
+   REAL(KIND=dp), PARAMETER :: jacobi_floor = 1.0E-16_dp
    ! Largest fit matrix K of the grid optimization that every rank factors itself (LAPACK).
    INTEGER, PARAMETER, PRIVATE :: max_grid_points_of_replicated_K = 2000
 

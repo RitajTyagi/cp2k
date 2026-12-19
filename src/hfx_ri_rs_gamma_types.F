@@ -15,6 +15,8 @@ MODULE hfx_ri_rs_gamma_types
    USE basis_set_types,                 ONLY: gto_basis_set_p_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_release,&
                                               dbcsr_type
+   USE cp_fm_types,                     ONLY: cp_fm_release,&
+                                              cp_fm_type
    USE kinds,                           ONLY: dp
    USE ri_rs_types,                     ONLY: grid_panel_cache_release,&
                                               grid_panel_cache_type,&
@@ -64,6 +66,15 @@ MODULE hfx_ri_rs_gamma_types
       REAL(KIND=dp)                                      :: time_setup = 0.0_dp, &
                                                             time_builds = 0.0_dp
       INTEGER                                            :: n_ks_builds = 0
+      ! forces (ri_rs%forces_in_run): the eigenpairs of the RI metric, M U = U diag(λ) (molecule
+      ! with AUTO_RI: M U = M_AA U diag(λ)), whose regularized inverse M⁺ = U diag(λ/(λ² + µ²)) Uᵀ
+      ! with µ = ε mean(λ) is in Ṽ, that ε, and the interaction V before M⁺ V M⁺
+      ! (hfx_ri_rs_gamma_forces_stress)
+      LOGICAL                                            :: derivative_data_kept = .FALSE.
+      REAL(KIND=dp)                                      :: regularization_metric_inverse = 0.0_dp
+      TYPE(cp_fm_type)                                   :: metric_eigenvectors = cp_fm_type(), &
+                                                            interaction = cp_fm_type()
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: metric_eigenvalues
    END TYPE hfx_ri_rs_gamma_type
 
 CONTAINS
@@ -80,6 +91,10 @@ CONTAINS
       CALL auto_ri_release(ri_rs_hfx%auto_ri)
       IF (ri_rs_hfx%V_aux_built) CALL dbcsr_release(ri_rs_hfx%matrix_V_aux)
       CALL grid_panel_cache_release(ri_rs_hfx%panel_cache)
+      IF (ri_rs_hfx%derivative_data_kept) THEN
+         CALL cp_fm_release(ri_rs_hfx%metric_eigenvectors)
+         CALL cp_fm_release(ri_rs_hfx%interaction)
+      END IF
       IF (ASSOCIATED(ri_rs_hfx%basis_set_AO)) DEALLOCATE (ri_rs_hfx%basis_set_AO)
       IF (ASSOCIATED(ri_rs_hfx%basis_set_RI)) DEALLOCATE (ri_rs_hfx%basis_set_RI)
       DEALLOCATE (ri_rs_hfx)

@@ -69,7 +69,8 @@ MODULE ri_rs_setup
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_setup'
 
-   PUBLIC :: build_ri_rs_grid_and_Z_lP_gamma
+   PUBLIC :: build_ri_rs_grid_and_Z_lP_gamma, build_phi_on_sphere, classify_z_lp_atoms, &
+             lpt_assign_atoms
 
    ! Fitted Z_lP columns of one atom on the sphere rows grid_idx, kept for its translated images
    TYPE z_lp_fit_type

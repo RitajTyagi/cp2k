@@ -238,10 +238,12 @@ CONTAINS
 
       my_x_data => qs_env%x_data
       IF (PRESENT(external_x_data)) my_x_data => external_x_data
-      ! RI-RS HFX without k-points (DFT%XC%HF%RI_RS) has no forces and stress
+      ! RI-RS HFX without k-points (DFT%XC%HF%RI_RS) has no four-centre integrals: its forces and
+      ! stress of the SCF energy are computed in hfx_ri_rs_gamma_forces_stress, response terms are not
+      ! implemented
       IF (my_x_data(1, 1)%do_hfx_ri_rs_gamma) THEN
-         CALL cp_abort(__LOCATION__, "Forces and stress of DFT%XC%HF%RI_RS without k-points "// &
-                       "are not implemented")
+         CALL cp_abort(__LOCATION__, "DFT%XC%HF%RI_RS without k-points has forces and stress only "// &
+                       "for the SCF energy (no response terms)")
       END IF
 
       !! One atom systems have no contribution to forces

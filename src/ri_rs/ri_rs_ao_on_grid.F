@@ -50,9 +50,12 @@ CONTAINS
 !> \param periodic_images Sum all images h n along periodic axes with |d − h n| inside the cutoff
 !>        (lattice_images_in_range; cutoff_squared required), only image 0 along other axes.
 !> \param minimum_image Wrap displacements into the cell (default true); disable for explicit images.
+!> \param dphi_moment Optional first moments of the derivatives over the images,
+!>        Σ_images ∂ϕ_μ(d)/∂d_α d_β, accumulated into dphi_moment(α,β,l,μ) (stress)
 ! **************************************************************************************************
    SUBROUTINE evaluate_ao_basis_on_grid(phi, grid_points, basis, source_position, cell, &
-                                        dphi, cutoff_squared, periodic_images, minimum_image)
+                                        dphi, cutoff_squared, periodic_images, minimum_image, &
+                                        dphi_moment)
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: phi
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: grid_points
       TYPE(gto_basis_set_type), POINTER                  :: basis
@@ -62,6 +65,8 @@ CONTAINS
          OPTIONAL                                        :: dphi
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: cutoff_squared
       LOGICAL, INTENT(IN), OPTIONAL                      :: periodic_images, minimum_image
+      REAL(KIND=dp), DIMENSION(:, :, :, :), &
+         INTENT(INOUT), OPTIONAL                         :: dphi_moment
 
       INTEGER                                            :: first_sgf, ialpha, ico, iend_co, ipgf, &
                                                             ipoint, irow, iset, isgf, ishell, &
@@ -69,8 +74,8 @@ CONTAINS
                                                             lx, ly, lz, n_cart_total
       INTEGER, DIMENSION(3)                              :: n_hi, n_lo
       LOGICAL                                            :: sum_images, use_minimum_image
-      REAL(KIND=dp) :: exponent, exponential, hmat(3, 3), polynomial, polynomial_derivative(3), &
-         radius2, relative(3), relative_raw(3), weight
+      REAL(KIND=dp) :: d_value, exponent, exponential, hmat(3, 3), polynomial, &
+         polynomial_derivative(3), radius2, relative(3), relative_raw(3), weight
 
       CPASSERT(ASSOCIATED(basis))
       CPASSERT(SIZE(grid_points, 1) == 3)
@@ -79,6 +84,11 @@ CONTAINS
          CPASSERT(SIZE(dphi, 1) == 3)
          CPASSERT(SIZE(dphi, 2) == SIZE(phi, 1))
          CPASSERT(SIZE(dphi, 3) == SIZE(phi, 2))
+      END IF
+      IF (PRESENT(dphi_moment)) THEN
+         CPASSERT(SIZE(dphi_moment, 1) == 3 .AND. SIZE(dphi_moment, 2) == 3)
+         CPASSERT(SIZE(dphi_moment, 3) == SIZE(phi, 1))
+         CPASSERT(SIZE(dphi_moment, 4) == SIZE(phi, 2))
       END IF
 
       use_minimum_image = .TRUE.
@@ -94,12 +104,12 @@ CONTAINS
       n_hi = 0
 
       !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) &
-      !$OMP SHARED(phi, dphi, grid_points, cell, basis, source_position, cutoff_squared, ncoset, indco) &
+      !$OMP SHARED(phi, dphi, dphi_moment, grid_points, cell, basis, source_position, cutoff_squared, ncoset, indco) &
       !$OMP SHARED(sum_images, hmat, use_minimum_image) &
       !$OMP PRIVATE(ipoint, relative, radius2, iset, n_cart_total, ishell, l, istart_co, &
       !$OMP         iend_co, first_sgf, last_sgf, ipgf, exponent, exponential, isgf, ico, &
       !$OMP         irow, weight, lx, ly, lz, polynomial, polynomial_derivative, ialpha, &
-      !$OMP         relative_raw, ix, iy, iz) FIRSTPRIVATE(n_lo, n_hi)
+      !$OMP         relative_raw, ix, iy, iz, d_value) FIRSTPRIVATE(n_lo, n_hi)
       DO ipoint = 1, SIZE(grid_points, 2)
          relative_raw = grid_points(:, ipoint) - source_position
          IF (.NOT. sum_images .AND. use_minimum_image) relative_raw = pbc(relative_raw, cell)
@@ -137,7 +147,7 @@ CONTAINS
                            polynomial = relative(1)**lx*relative(2)**ly*relative(3)**lz
                            phi(ipoint, isgf) = phi(ipoint, isgf) + weight*polynomial*exponential
 
-                           IF (PRESENT(dphi)) THEN
+                           IF (PRESENT(dphi) .OR. PRESENT(dphi_moment)) THEN
                               polynomial_derivative = 0.0_dp
                               IF (lx > 0) polynomial_derivative(1) = REAL(lx, dp)*relative(1)**(lx - 1)* &
                                                                      relative(2)**ly*relative(3)**lz
@@ -146,9 +156,16 @@ CONTAINS
                               IF (lz > 0) polynomial_derivative(3) = REAL(lz, dp)*relative(1)**lx* &
                                                                      relative(2)**ly*relative(3)**(lz - 1)
                               DO ialpha = 1, 3
-                                 dphi(ialpha, ipoint, isgf) = dphi(ialpha, ipoint, isgf) + weight*exponential* &
-                                                              (polynomial_derivative(ialpha) - &
+                                 d_value = weight*exponential*(polynomial_derivative(ialpha) - &
                                                                2.0_dp*exponent*relative(ialpha)*polynomial)
+                                 IF (PRESENT(dphi)) THEN
+                                    dphi(ialpha, ipoint, isgf) = dphi(ialpha, ipoint, isgf) + d_value
+                                 END IF
+                                 ! Σ_images ∂_α ϕ_μ(d) d_β
+                                 IF (PRESENT(dphi_moment)) THEN
+                                    dphi_moment(ialpha, :, ipoint, isgf) = &
+                                       dphi_moment(ialpha, :, ipoint, isgf) + d_value*relative(:)
+                                 END IF
                               END DO
                            END IF
                         END DO

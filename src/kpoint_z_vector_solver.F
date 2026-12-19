@@ -64,6 +64,7 @@
 ! **************************************************************************************************
 MODULE kpoint_z_vector_solver
    USE atomic_kind_types,               ONLY: atomic_kind_type
+   USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_cfm_basic_linalg,             ONLY: cp_cfm_scale_and_add,&
                                               cp_cfm_trace
    USE cp_cfm_types,                    ONLY: cp_cfm_create,&
@@ -87,12 +88,14 @@ MODULE kpoint_z_vector_solver
                                               dbcsr_deallocate_matrix_set
    USE cp_fm_basic_linalg,              ONLY: cp_fm_scale_and_add,&
                                               cp_fm_transpose
+   USE cp_fm_diag,                      ONLY: cp_fm_geeig_canon
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
    USE cp_fm_types,                     ONLY: cp_fm_copy_general,&
                                               cp_fm_create,&
                                               cp_fm_release,&
+                                              cp_fm_to_fm,&
                                               cp_fm_type
    USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit
    USE dft_plus_u,                      ONLY: plus_u_kp_apply_mo,&
@@ -111,8 +114,12 @@ MODULE kpoint_z_vector_solver
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type
    USE kinds,                           ONLY: dp
-   USE kpoint_methods,                  ONLY: kpoint_density_transform
+   USE kpoint_methods,                  ONLY: kpoint_density_transform,&
+                                              kpoint_env_initialize,&
+                                              kpoint_initialize_mo_set,&
+                                              kpoint_initialize_mos
    USE kpoint_types,                    ONLY: get_kpoint_info,&
+                                              kpoint_create,&
                                               kpoint_env_type,&
                                               kpoint_type
    USE mathconstants,                   ONLY: z_one,&
@@ -157,6 +164,8 @@ MODULE kpoint_z_vector_solver
    USE qs_local_rho_types,              ONLY: local_rho_set_create,&
                                               local_rho_set_release,&
                                               local_rho_type
+   USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_oce_methods,                  ONLY: build_oce_matrices
    USE qs_oce_types,                    ONLY: allocate_oce_set,&
@@ -170,6 +179,8 @@ MODULE kpoint_z_vector_solver
                                               calculate_rho_atom_coeff
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_scf_types,                    ONLY: general_diag_method_nr,&
+                                              qs_scf_env_type
    USE qs_vxc,                          ONLY: qs_vxc_create
    USE qs_vxc_atom,                     ONLY: calculate_vxc_atom
    USE scf_control_types,               ONLY: scf_control_type
@@ -186,6 +197,7 @@ MODULE kpoint_z_vector_solver
              bloch_matrices_from_orbital_basis, density_matrix_rs_from_bloch_matrices, &
              ao_matrix_rs_in_orbital_basis, orbital_basis_matrices_create, &
              orbital_basis_matrices_release, ao_matrix_on_all_ranks_create, &
+             kpoints_with_all_scf_orbitals, &
              keep_electron_number_fixed, scf_electronic_temperature, &
              build_one_centre_projections_with_derivatives, create_local_rho_set_of_density_matrix
 
@@ -1318,6 +1330,106 @@ CONTAINS
       CALL cp_fm_struct_release(fm_struct)
 
    END SUBROUTINE ao_matrix_on_all_ranks_create
+
+! **************************************************************************************************
+!> \brief Returns a kpoint_type with all n_AO SCF orbitals C_μn(k) and orbital energies ε_n(k) of
+!>        every spin at every k point, the basis of the matrices of this module.
+!>        SCF with k-points: the kpoint_type of the SCF; nothing is computed (needs ADDED_MOS -1).
+!>        SCF at the Γ point only: qs_env has no kpoint_type and possibly only the occupied
+!>        orbitals. A kpoint_type with the single k point Γ is created here. It gets the orbitals
+!>        of the SCF if these are all n_AO orbitals (diagonalisation with ADDED_MOS -1); otherwise
+!>        (OT, fewer orbitals) the Kohn-Sham matrix of the spin is diagonalised for all n_AO
+!>        orbitals (canonical orthogonalisation with SCF%EPS_EIGVAL). With it, the same routines
+!>        compute the Z-vector and the forces with k-points and at the Γ point (DFT%SOC,
+!>        RI_RS_RPA). The caller releases it (kpoint_release) for a Γ-only SCF.
+!> \param qs_env ...
+!> \param kpoints ...
+! **************************************************************************************************
+   SUBROUTINE kpoints_with_all_scf_orbitals(qs_env, kpoints)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(kpoint_type), POINTER                         :: kpoints
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'kpoints_with_all_scf_orbitals'
+
+      INTEGER                                            :: handle, ispin, n_ao, n_mo
+      LOGICAL                                            :: do_kpoints
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues, occupation
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      TYPE(cp_fm_type)                                   :: fm_ks, fm_mo, fm_mo_k_group, fm_s, &
+                                                            fm_work
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks, matrix_s
+      TYPE(kpoint_env_type), POINTER                     :: kp
+      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(scf_control_type), POINTER                    :: scf_control
+
+      CALL timeset(routineN, handle)
+
+      NULLIFY (kpoints)
+      CALL get_qs_env(qs_env, do_kpoints=do_kpoints, mos=mos)
+      CALL get_mo_set(mos(1), nao=n_ao)
+
+      IF (do_kpoints) THEN
+         ! the k points of the SCF
+         CALL get_qs_env(qs_env, kpoints=kpoints)
+         CALL get_mo_set(kpoints%kp_env(1)%mos(1), nmo=n_mo)
+         IF (n_mo < n_ao) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "The Z-vector equation with k points needs all orbitals "// &
+                          "of the SCF: set SCF%ADDED_MOS -1.")
+         END IF
+      ELSE
+         CALL get_qs_env(qs_env, para_env=para_env, blacs_env=blacs_env, matrix_ks=matrix_ks, &
+                         matrix_s=matrix_s, scf_control=scf_control, scf_env=scf_env)
+         ! a kpoint_type with the single k point Γ
+         CALL kpoint_create(kpoints)
+         kpoints%kp_scheme = "GAMMA"
+         kpoints%nkp = 1
+         ALLOCATE (kpoints%xkp(3, 1), kpoints%wkp(1))
+         kpoints%xkp(:, 1) = 0.0_dp
+         kpoints%wkp(1) = 1.0_dp
+         CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
+         CALL kpoint_initialize_mos(kpoints, mos, added_mos=n_ao)
+         CALL kpoint_initialize_mo_set(kpoints)
+         kp => kpoints%kp_env(1)
+
+         CALL ao_matrix_on_all_ranks_create(kpoints, fm_mo)
+         DO ispin = 1, SIZE(mos)
+            CALL get_mo_set(mos(ispin), nmo=n_mo, mo_coeff=mo_coeff, eigenvalues=eigenvalues, &
+                            occupation_numbers=occupation)
+            ! occupations of the SCF (with SCF%SMEAR fractional); orbitals beyond n_mo are empty
+            kp%mos(ispin)%occupation_numbers(:) = 0.0_dp
+            kp%mos(ispin)%occupation_numbers(1:n_mo) = occupation(1:n_mo)
+            IF (n_mo == n_ao .AND. scf_env%method == general_diag_method_nr) THEN
+               ! SCF by diagonalisation with ADDED_MOS -1: the SCF has all n_AO orbitals
+               CALL cp_fm_to_fm(mo_coeff, fm_mo)
+               kp%mos(ispin)%eigenvalues(:) = eigenvalues(:)
+            ELSE
+               ! all n_AO orbitals and orbital energies of the Kohn-Sham matrix at the Γ point
+               CALL ao_matrix_on_all_ranks_create(kpoints, fm_ks)
+               CALL ao_matrix_on_all_ranks_create(kpoints, fm_s)
+               CALL ao_matrix_on_all_ranks_create(kpoints, fm_work)
+               CALL copy_dbcsr_to_fm(matrix_ks(ispin)%matrix, fm_ks)
+               CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, fm_s)
+               CALL cp_fm_geeig_canon(fm_ks, fm_s, fm_mo, kp%mos(ispin)%eigenvalues, fm_work, &
+                                      scf_control%eps_eigval)
+               CALL cp_fm_release(fm_ks)
+               CALL cp_fm_release(fm_s)
+               CALL cp_fm_release(fm_work)
+            END IF
+            CALL cp_fm_create(fm_mo_k_group, kp%mos(ispin)%cmo_coeff%matrix_struct)
+            CALL cp_fm_copy_general(fm_mo, fm_mo_k_group, para_env)
+            CALL cp_fm_to_cfm(msourcer=fm_mo_k_group, mtarget=kp%mos(ispin)%cmo_coeff)
+            CALL cp_fm_release(fm_mo_k_group)
+         END DO
+         CALL cp_fm_release(fm_mo)
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE kpoints_with_all_scf_orbitals
 
 ! **************************************************************************************************
 !> \brief Adds the plane-wave part of the strain derivative of

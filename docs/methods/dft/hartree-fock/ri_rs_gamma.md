@@ -7,10 +7,9 @@ cell can be non-periodic or periodic in one, two or three directions
 ([PERIODIC](#CP2K_INPUT.FORCE_EVAL.SUBSYS.CELL.PERIODIC)). The implementation uses the real-space
 resolution of the identity (RI-RS) \[[](#Duchemin2019), [](#Duchemin2021)\] with the sparse matrices
 on real-space grid points of the RI-RS *GW* algorithm for large systems \[[](#Tyagi2026b)\]. The
-exchange matrix of the SCF and the exchange energy are available, for restricted and unrestricted
-Kohn-Sham calculations and together with [ADMM](./admm). Forces and the stress tensor are not
-implemented yet; CP2K stops if they are requested. For crystals with a small unit cell and k-point
-sampling, see [HFX with RI-RS and k-points](./ri_rs_kpoints).
+exchange matrix of the SCF, the exchange energy, the forces and the stress tensor are available, for
+restricted and unrestricted Kohn-Sham calculations and together with [ADMM](./admm). For crystals
+with a small unit cell and k-point sampling, see [HFX with RI-RS and k-points](./ri_rs_kpoints).
 
 ## Application domain
 
@@ -101,6 +100,17 @@ term of `COULOMB` and `MIX_CL` and the finite term of `SHORTRANGE` and `TRUNCATE
 $N \times N \times N$ unit cells then gives the energy of the k-point calculation on an
 $N \times N \times N$ mesh that contains the $\Gamma$-point. In a two-dimensional cell, the constant
 part of the $\mathbf{G}_\parallel=\mathbf{0}$ term is added in the same way.
+
+**Forces and stress.** The forces and the stress tensor are the analytic derivatives of $E_\text{x}$
+with respect to the atomic positions and the cell; the grid points move with their atoms.
+$E_\text{x}$ depends on the geometry through $\phi_\mu(\mathbf{r}_\ell)$, $Z_{\ell P}$, $M_{PQ}$,
+$V^\text{x}_{PQ}$ and, in the $\mathbf{G}=\mathbf{0}$ term, the overlap matrix. The derivative of
+$Z_{\ell P}$ is not computed: the fit equations of every atom are solved once more, with the
+derivative of $E_\text{x}$ with respect to $Z_{\ell P}$ on the right-hand side, and the solution is
+multiplied with the derivatives of the three-center integrals $(\mu\nu|P)$ and of the AO values at
+the grid points. The selection of the grid points and the `AUTO_RI` basis do not follow the
+geometry: a geometry optimization or molecular dynamics run keeps those of its first geometry, so
+that all its geometries belong to one energy surface.
 
 ## Simple example (HSE06 for a silicon supercell)
 
@@ -210,7 +220,8 @@ set `PERIODIC NONE` in the sections [CELL](#CP2K_INPUT.FORCE_EVAL.SUBSYS.CELL) a
 [POISSON](#CP2K_INPUT.FORCE_EVAL.DFT.POISSON) (with a Poisson solver for non-periodic systems); the
 section `&RI_RS` stays the same. More inputs (molecules, wires, slabs and three-dimensional cells
 with all four interactions, UKS, ADMM, RI basis sets from `&KIND`) are in the directory
-`tests/QS/regtest-hfx-ri-rs-gamma`.
+`tests/QS/regtest-hfx-ri-rs-gamma`, inputs with forces and with the stress tensor in
+`tests/QS/regtest-hfx-ri-rs-gamma-forces` and `tests/QS/regtest-hfx-ri-rs-gamma-stress`.
 
 ## Practical advice
 
@@ -230,9 +241,9 @@ with all four interactions, UKS, ADMM, RI basis sets from `&KIND`) are in the di
 - **RI-RS grid**: either
   [GRID_OPTIMIZATION](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.RI_RS.GRID_OPTIMIZATION), where
   [RS_AO_RATIO](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.RI_RS.GRID_OPTIMIZATION.RS_AO_RATIO) is the number
-  of grid points per AO basis function (default 7), or a tabulated grid
-  ([GRID_SELECT](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.RI_RS.GRID_SELECT), elements up to Kr). More grid
-  points are more accurate and need more time and memory.
+  of grid points per AO basis function (default 7, and 16 for forces and stress), or a tabulated
+  grid ([GRID_SELECT](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.RI_RS.GRID_SELECT), elements up to Kr). More
+  grid points are more accurate and need more time and memory.
 - **Interaction**: molecules and three-dimensional cells take
   [POTENTIAL_TYPE](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.INTERACTION_POTENTIAL.POTENTIAL_TYPE) `COULOMB`
   (Hartree-Fock, PBE0), `TRUNCATED`, `SHORTRANGE` (HSE06) and `MIX_CL` (CAM-B3LYP, ωB97X). Cells
@@ -263,6 +274,17 @@ with all four interactions, UKS, ADMM, RI basis sets from `&KIND`) are in the di
   $4 \times 4$ supercell of a hexagonal boron nitride monolayer (32 atoms) differs by 1.4 mHa
   (truncated interaction, 4 Å) and 0.9 mHa (short-range interaction, $\omega_\text{x} = 0.3$) with
   `RI_AO_RATIO 3`, and by less than 1 mHa with `RI_AO_RATIO 4` and 5.
+- **Forces and stress**: they are available for all cells and interactions listed above, for UKS,
+  ADMM, `AUTO_RI` and RI basis sets from `&KIND`. The analytic forces agree with finite differences
+  of the energy within $3\cdot10^{-7}$ Ha/bohr and the stress tensor within 0.3 bar (molecules,
+  wires, slabs and three-dimensional cells), and the forces of a $3 \times 3 \times 3$ supercell
+  agree with those of the k-point calculation within $4\cdot10^{-7}$ Ha/bohr (helium crystal). The
+  derivatives of the three-center integrals take most of the time: for the silicon supercell above
+  with `RS_AO_RATIO 7`, the forces take about four times longer than the set-up of the geometry. An
+  RI basis set from `&KIND` with nearly linearly dependent functions (the largest sets of
+  `BASIS_RI_MOLOPT`, for example) gives inaccurate forces with the default of
+  [REGULARIZATION_RI](#CP2K_INPUT.FORCE_EVAL.DFT.XC.HF.RI_RS.REGULARIZATION_RI); use
+  `REGULARIZATION_RI 1.0E-4` with such a set, or `AUTO_RI`.
 - **ADMM**: RI-RS HFX works together with [ADMM](./admm), which makes the calculation much faster
   for large basis sets.
 - **Memory**: the batches of $V^\text{x}_{\ell\ell'}$ are kept between the SCF steps if they need at

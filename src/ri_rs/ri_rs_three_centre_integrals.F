@@ -25,6 +25,7 @@ MODULE ri_rs_three_centre_integrals
                                               coulomb_integral_init
    USE input_constants,                 ONLY: do_potential_coulomb,&
                                               do_potential_id,&
+                                              do_potential_mix_cl_trunc,&
                                               do_potential_short,&
                                               do_potential_truncated
    USE integral_library_types,          ONLY: coulomb_operator_type,&
@@ -49,11 +50,15 @@ MODULE ri_rs_three_centre_integrals
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_three_centre_integrals'
 
+   ! Modes of primitive_triples_in_range
+   INTEGER, PARAMETER, PRIVATE :: in_range_zero = 1, in_range_contract = 2
+
    PUBLIC :: three_centre_integrals_of_atom_triple, three_centre_integrals_of_atom_triple_images, &
              three_centre_integral_derivatives_of_atom_triple, three_centre_context_create, &
              three_centre_context_release, three_centre_workspace_create, &
              three_centre_workspace_release, &
-             build_3c_integral_block
+             build_3c_integral_block, three_centre_image_cells_of_atom_triple, &
+             three_centre_integral_derivatives_image_sum
 
 CONTAINS
 
@@ -787,6 +792,369 @@ CONTAINS
    END SUBROUTINE three_centre_integral_derivatives_of_atom_triple
 
 ! **************************************************************************************************
+!> \brief Image-summed 3c integrals of ONE atom triple over the image triples n,
+!>          I_μν,P = Σ_n (μ(atom_j, R_n) ν(atom_k, S_n) | P(atom_i, 0)),
+!>        and their derivatives contracted with the given Q_μν,P,
+!>          g_j,α = Σ_n Σ_μνP Q_μν,P ∂_α(μ_Rn ν_Sn|P)/∂R_j,   also g_k,α;
+!>        the derivative with respect to the centre of atom_i is minus their sum. Optionally the
+!>        first moment of the contracted derivatives in the lattice shifts R_n, S_n (stress),
+!>          m_αβ = Σ_n [g_j,α(n) R_n,β + g_k,α(n) S_n,β].
+!>        Q is transformed to the primitive Cartesian functions once per set triple,
+!>        Q'_abc = Σ_μνP C_aμ C_bν C_cP Q_μν,P, and contracted with the primitive derivatives of
+!>        every image; the primitive values are summed over the images before their contraction
+!>        (as build_3c_set_triples). Set screening as in
+!>        three_centre_integral_derivatives_of_atom_triple; the derivatives and values of the
+!>        primitive triples within the range of their radii (primitive_triples_in_range) enter.
+!> \param int_3c I, indexed (μ, ν, P), overwritten
+!> \param g_j Σ_μνP Q_μν,P ∂I_μν,P/∂R_j, overwritten
+!> \param g_k Σ_μνP Q_μν,P ∂I_μν,P/∂R_k, overwritten
+!> \param Q Q_μν,P, indexed as int_3c
+!> \param ctx shared context from three_centre_context_create
+!> \param ws per-thread workspace with derivative_order = 1
+!> \param value_ws per-thread workspace for the values, with derivative_order = 0
+!> \param work per-thread scratch of the primitive blocks, enlarged when needed
+!> \param atom_j atom of the AO function μ
+!> \param atom_k atom of the AO function ν
+!> \param atom_i atom of the RI function P, in the reference cell
+!> \param cells_j R_n, indexed (direction, n), e.g. from three_centre_image_cells_of_atom_triple
+!> \param cells_k S_n, same layout
+!> \param n_img number of image triples
+!> \param moment m, indexed (α, β), overwritten (optional)
+! **************************************************************************************************
+   SUBROUTINE three_centre_integral_derivatives_image_sum(int_3c, g_j, g_k, Q, ctx, ws, value_ws, &
+                                                          work, atom_j, atom_k, atom_i, cells_j, &
+                                                          cells_k, n_img, moment)
+
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: int_3c
+      REAL(KIND=dp), DIMENSION(3), INTENT(OUT)           :: g_j, g_k
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: Q
+      TYPE(three_centre_context_type), INTENT(IN)        :: ctx
+      TYPE(three_centre_workspace_type), INTENT(INOUT)   :: ws, value_ws
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), &
+         INTENT(INOUT), TARGET                           :: work
+      INTEGER, INTENT(IN)                                :: atom_j, atom_k, atom_i
+      INTEGER, DIMENSION(:, :), INTENT(IN)               :: cells_j, cells_k
+      INTEGER, INTENT(IN)                                :: n_img
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT), &
+         OPTIONAL                                        :: moment
+
+      INTEGER :: beta, i_used, ikind, img, iset, jkind, jset, kkind, kset, n_prim, n_used, ncoi, &
+         ncoj, ncok, ni, nj, nk, nseti, nsetj, nsetk, off_contr, off_x1, off_x2, sgfi, sgfj, sgfk
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: img_used
+      INTEGER, DIMENSION(:), POINTER                     :: lmax_i, lmax_j, lmax_k, lmin_i, lmin_j, &
+                                                            lmin_k, npgfi, npgfj, npgfk, nsgfi, &
+                                                            nsgfj, nsgfk
+      INTEGER, DIMENSION(:, :), POINTER                  :: first_sgf_i, first_sgf_j, first_sgf_k
+      REAL(KIND=dp)                                      :: dij, dik, djk, dr_pgf
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: img_dist, img_rj, img_rk, shift_j, &
+                                                            shift_k
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: q_blk, x1, x2
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: contr, q_prim, val, val_sum
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :, :), &
+         POINTER                                         :: der
+      REAL(KIND=dp), DIMENSION(3)                        :: g_j_img, g_k_img, ri, rj0, rk0
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_i, set_radius_j, set_radius_k
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgf_i, rpgf_j, rpgf_k, zeti, zetj, zetk
+
+      int_3c(:, :, :) = 0.0_dp
+      g_j(:) = 0.0_dp
+      g_k(:) = 0.0_dp
+      IF (PRESENT(moment)) moment(:, :) = 0.0_dp
+      IF (n_img == 0) RETURN
+
+      ! centres and distances (|R_k − R_j|, |R_j − R_i|, |R_k − R_i|) of every image triple
+      ri = pbc(ctx%particle_set(atom_i)%r(1:3), ctx%cell)
+      rj0 = pbc(ctx%particle_set(atom_j)%r(1:3), ctx%cell)
+      rk0 = pbc(ctx%particle_set(atom_k)%r(1:3), ctx%cell)
+      ALLOCATE (img_rj(3, n_img), img_rk(3, n_img), img_dist(3, n_img), shift_j(3, n_img), &
+                shift_k(3, n_img), img_used(n_img))
+      DO img = 1, n_img
+         ! lattice shifts R_n = h cells_j, S_n = h cells_k
+         shift_j(:, img) = ctx%hmat(:, 1)*REAL(cells_j(1, img), dp) + &
+                           ctx%hmat(:, 2)*REAL(cells_j(2, img), dp) + &
+                           ctx%hmat(:, 3)*REAL(cells_j(3, img), dp)
+         shift_k(:, img) = ctx%hmat(:, 1)*REAL(cells_k(1, img), dp) + &
+                           ctx%hmat(:, 2)*REAL(cells_k(2, img), dp) + &
+                           ctx%hmat(:, 3)*REAL(cells_k(3, img), dp)
+         img_rj(:, img) = rj0 + shift_j(:, img)
+         img_rk(:, img) = rk0 + shift_k(:, img)
+         img_dist(1, img) = NORM2(img_rk(:, img) - img_rj(:, img))
+         img_dist(2, img) = NORM2(img_rj(:, img) - ri)
+         img_dist(3, img) = NORM2(img_rk(:, img) - ri)
+      END DO
+      dr_pgf = primitive_screen_range(ctx%potential_parameter)
+
+      ikind = ctx%kind_of(atom_i)
+      jkind = ctx%kind_of(atom_j)
+      kkind = ctx%kind_of(atom_k)
+      CALL get_gto_basis_set(ctx%basis_i(ikind)%gto_basis_set, first_sgf=first_sgf_i, &
+                             lmax=lmax_i, lmin=lmin_i, npgf=npgfi, nset=nseti, &
+                             nsgf_set=nsgfi, pgf_radius=rpgf_i, set_radius=set_radius_i, zet=zeti)
+      CALL get_gto_basis_set(ctx%basis_j(jkind)%gto_basis_set, first_sgf=first_sgf_j, &
+                             lmax=lmax_j, lmin=lmin_j, npgf=npgfj, nset=nsetj, &
+                             nsgf_set=nsgfj, pgf_radius=rpgf_j, set_radius=set_radius_j, zet=zetj)
+      CALL get_gto_basis_set(ctx%basis_k(kkind)%gto_basis_set, first_sgf=first_sgf_k, &
+                             lmax=lmax_k, lmin=lmin_k, npgf=npgfk, nset=nsetk, &
+                             nsgf_set=nsgfk, pgf_radius=rpgf_k, set_radius=set_radius_k, zet=zetk)
+
+      DO iset = 1, nseti
+         DO jset = 1, nsetj
+            DO kset = 1, nsetk
+               ncoi = npgfi(iset)*ncoset(lmax_i(iset))
+               ncoj = npgfj(jset)*ncoset(lmax_j(jset))
+               ncok = npgfk(kset)*ncoset(lmax_k(kset))
+               IF (ncoj*ncok*ncoi <= 0) CYCLE
+
+               ! image triples that pass the set-radius screens
+               n_used = 0
+               DO img = 1, n_img
+                  djk = img_dist(1, img)
+                  dij = img_dist(2, img)
+                  dik = img_dist(3, img)
+                  IF (set_radius_j(jset) + set_radius_i(iset) + ctx%dr_ij < dij) CYCLE
+                  IF (set_radius_j(jset) + set_radius_k(kset) + ctx%dr_jk < djk) CYCLE
+                  IF (set_radius_k(kset) + set_radius_i(iset) + ctx%dr_ik < dik) CYCLE
+                  n_used = n_used + 1
+                  img_used(n_used) = img
+               END DO
+               IF (n_used == 0) CYCLE
+
+               ! scratch: derivatives on j and k (6 components), values of one image, their sum,
+               ! Q', the block of Q, the two half-transformed blocks of Q, contracted values
+               nj = nsgfj(jset)
+               nk = nsgfk(kset)
+               ni = nsgfi(iset)
+               sgfi = first_sgf_i(1, iset)
+               sgfj = first_sgf_j(1, jset)
+               sgfk = first_sgf_k(1, kset)
+               n_prim = ncoj*ncok*ncoi
+               off_x1 = 9*n_prim + nj*nk*ni
+               off_x2 = off_x1 + nk*ni*ncoj
+               off_contr = off_x2 + ni*ncoj*ncok
+               IF (SIZE(work) < off_contr + nj*nk*ni) THEN
+                  DEALLOCATE (work)
+                  ALLOCATE (work(off_contr + nj*nk*ni))
+               END IF
+               der(1:ncoj, 1:ncok, 1:ncoi, 1:6) => work(1:6*n_prim)
+               val(1:ncoj, 1:ncok, 1:ncoi) => work(6*n_prim + 1:7*n_prim)
+               val_sum(1:ncoj, 1:ncok, 1:ncoi) => work(7*n_prim + 1:8*n_prim)
+               q_prim(1:ncoj, 1:ncok, 1:ncoi) => work(8*n_prim + 1:9*n_prim)
+               q_blk(1:nj, 1:nk*ni) => work(9*n_prim + 1:off_x1)
+               x1(1:nk*ni, 1:ncoj) => work(off_x1 + 1:off_x2)
+               x2(1:ni*ncoj, 1:ncok) => work(off_x2 + 1:off_contr)
+               contr(1:nj, 1:nk, 1:ni) => work(off_contr + 1:off_contr + nj*nk*ni)
+
+               ! Q'_abc = Σ_μνP C_aμ C_bν C_cP Q_μν,P, one index per DGEMM (tspj = Cᵀ of j):
+               ! X1_νP,a = Σ_μ Q_μ,νP C_aμ,  X2_Pa,b = Σ_ν X1_ν,Pa C_bν,  Q'_ab,c = Σ_P X2_P,ab C_cP
+               q_blk(:, :) = RESHAPE(Q(sgfj:sgfj + nj - 1, sgfk:sgfk + nk - 1, &
+                                       sgfi:sgfi + ni - 1), [nj, nk*ni])
+               CALL dgemm('T', 'N', nk*ni, ncoj, nj, 1.0_dp, q_blk, nj, &
+                          ctx%tspj(jset, jkind)%array, nj, 0.0_dp, x1, nk*ni)
+               CALL dgemm('T', 'T', ni*ncoj, ncok, nk, 1.0_dp, x1, nk, ctx%spk(kset, kkind)%array, &
+                          ncok, 0.0_dp, x2, ni*ncoj)
+               CALL dgemm('T', 'T', ncoj*ncok, ncoi, ni, 1.0_dp, x2, ni, &
+                          ctx%spi(iset, ikind)%array, ncoi, 0.0_dp, q_prim, ncoj*ncok)
+
+               ! Σ_n of the primitive values; g_j,α(n), g_k,α(n) from the primitive derivatives
+               ! of the primitive triples within the range of their radii (the test of
+               ! compute_coulomb_3c). Their entries are zeroed before the integrals of every image
+               ! and only they are read, so the result does not depend on which entries the
+               ! integral routines write.
+               val_sum(:, :, :) = 0.0_dp
+               DO i_used = 1, n_used
+                  img = img_used(i_used)
+                  djk = img_dist(1, img)
+                  dij = img_dist(2, img)
+                  dik = img_dist(3, img)
+                  CALL primitive_triples_in_range(in_range_zero, der, q_prim, val, val_sum, &
+                                                  n_used > 1, ncoset(lmax_j(jset)), npgfj(jset), &
+                                                  rpgf_j(:, jset), ncoset(lmax_k(kset)), &
+                                                  npgfk(kset), rpgf_k(:, kset), &
+                                                  ncoset(lmax_i(iset)), npgfi(iset), &
+                                                  rpgf_i(:, iset), dr_pgf, djk, dij, dik, g_j_img, &
+                                                  g_k_img)
+                  IF (n_used == 1) THEN
+                     CALL compute_coulomb_3c(value_ws%integrals, lmin_j(jset), lmax_j(jset), &
+                                             lmin_k(kset), lmax_k(kset), lmin_i(iset), &
+                                             lmax_i(iset), npgfj(jset), npgfk(kset), npgfi(iset), &
+                                             zetj(:, jset), zetk(:, kset), zeti(:, iset), &
+                                             rpgf_j(:, jset), rpgf_k(:, kset), rpgf_i(:, iset), &
+                                             img_rj(:, img), img_rk(:, img), ri, val_sum, &
+                                             ctx%potential_parameter, dab=djk, dac=dij, dbc=dik)
+                  ELSE
+                     CALL compute_coulomb_3c(value_ws%integrals, lmin_j(jset), lmax_j(jset), &
+                                             lmin_k(kset), lmax_k(kset), lmin_i(iset), &
+                                             lmax_i(iset), npgfj(jset), npgfk(kset), npgfi(iset), &
+                                             zetj(:, jset), zetk(:, kset), zeti(:, iset), &
+                                             rpgf_j(:, jset), rpgf_k(:, kset), rpgf_i(:, iset), &
+                                             img_rj(:, img), img_rk(:, img), ri, val, &
+                                             ctx%potential_parameter, dab=djk, dac=dij, dbc=dik)
+                  END IF
+                  CALL compute_coulomb_3c_derivs(der(:, :, :, 1:3), der(:, :, :, 4:6), &
+                                                 lmin_j(jset), lmax_j(jset), npgfj(jset), &
+                                                 zetj(:, jset), rpgf_j(:, jset), img_rj(:, img), &
+                                                 lmin_k(kset), lmax_k(kset), npgfk(kset), &
+                                                 zetk(:, kset), rpgf_k(:, kset), img_rk(:, img), &
+                                                 lmin_i(iset), lmax_i(iset), npgfi(iset), &
+                                                 zeti(:, iset), rpgf_i(:, iset), ri, &
+                                                 djk, dij, dik, ws%integrals, ctx%potential_parameter)
+                  CALL primitive_triples_in_range(in_range_contract, der, q_prim, val, val_sum, &
+                                                  n_used > 1, ncoset(lmax_j(jset)), npgfj(jset), &
+                                                  rpgf_j(:, jset), ncoset(lmax_k(kset)), &
+                                                  npgfk(kset), rpgf_k(:, kset), &
+                                                  ncoset(lmax_i(iset)), npgfi(iset), &
+                                                  rpgf_i(:, iset), dr_pgf, djk, dij, dik, g_j_img, &
+                                                  g_k_img)
+                  g_j(:) = g_j(:) + g_j_img(:)
+                  g_k(:) = g_k(:) + g_k_img(:)
+                  ! m_αβ += g_j,α(n) R_n,β + g_k,α(n) S_n,β
+                  IF (PRESENT(moment)) THEN
+                     DO beta = 1, 3
+                        moment(:, beta) = moment(:, beta) + g_j_img(:)*shift_j(beta, img) + &
+                                          g_k_img(:)*shift_k(beta, img)
+                     END DO
+                  END IF
+               END DO
+
+               ! I_μν,P = Σ_abc C_aμ C_bν C_cP Σ_n (a_Rn b_Sn|c)
+               CALL abc_contract_xsmm(contr, val_sum, ctx%tspj(jset, jkind)%array, &
+                                      ctx%spk(kset, kkind)%array, ctx%spi(iset, ikind)%array, &
+                                      ncoj, ncok, ncoi, nj, nk, ni, value_ws%cpp_buffer, &
+                                      value_ws%ccp_buffer)
+               int_3c(sgfj:sgfj + nj - 1, sgfk:sgfk + nk - 1, sgfi:sgfi + ni - 1) = contr(:, :, :)
+            END DO
+         END DO
+      END DO
+      DEALLOCATE (img_rj, img_rk, img_dist, shift_j, shift_k, img_used)
+
+   END SUBROUTINE three_centre_integral_derivatives_image_sum
+
+! **************************************************************************************************
+!> \brief Range added to the radii of the primitives in the range test of the primitive triples
+!>        with the RI function, as in compute_coulomb_3c.
+!> \param potential_parameter operator of the integrals
+!> \return the range
+! **************************************************************************************************
+   PURE FUNCTION primitive_screen_range(potential_parameter) RESULT(dr)
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential_parameter
+      REAL(KIND=dp)                                      :: dr
+
+      dr = 0.0_dp
+      IF (potential_parameter%potential_type == do_potential_truncated .OR. &
+          potential_parameter%potential_type == do_potential_short .OR. &
+          potential_parameter%potential_type == do_potential_mix_cl_trunc) THEN
+         dr = potential_parameter%cutoff_radius*cutoff_screen_factor
+      ELSE IF (potential_parameter%potential_type == do_potential_coulomb) THEN
+         dr = 1000000.0_dp
+      END IF
+
+   END FUNCTION primitive_screen_range
+
+! **************************************************************************************************
+!> \brief Work on the primitive triples (a, b, c) of one image triple and set triple within the
+!>        range of their radii, r_a + r_b ≥ |R_b − R_a|, r_b + r_c + dr ≥ |R_b − R_c|,
+!>        r_a + r_c + dr ≥ |R_a − R_c| (the test of compute_coulomb_3c), all their Cartesian
+!>        functions. With mode in_range_zero their entries of der (and of val if with_values) are
+!>        set to zero; with mode in_range_contract their primitive derivatives are contracted
+!>        with Q',
+!>          g_j,α = Σ_abc Q'_abc ∂_α(a b|c)/∂R_j,   g_k,α = Σ_abc Q'_abc ∂_α(a b|c)/∂R_k,
+!>        and with with_values their values are summed, val_sum += val.
+!> \param mode in_range_zero or in_range_contract
+!> \param der primitive derivatives on j (1:3) and k (4:6)
+!> \param q_prim Q'
+!> \param val primitive values of the image triple
+!> \param val_sum Σ_n of the primitive values
+!> \param with_values also val (zeroed) and val_sum (accumulated)
+!> \param nco_a Cartesian functions of every primitive of a, ncoset(l_max)
+!> \param npgfa number of primitives of a
+!> \param rpgfa radii of the primitives of a
+!> \param nco_b ...
+!> \param npgfb ...
+!> \param rpgfb ...
+!> \param nco_c ...
+!> \param npgfc ...
+!> \param rpgfc ...
+!> \param dr_pgf range of primitive_screen_range
+!> \param dab |R_b − R_a|
+!> \param dac |R_a − R_c|
+!> \param dbc |R_b − R_c|
+!> \param g_a g_j, overwritten (zero with in_range_zero)
+!> \param g_b g_k, overwritten (zero with in_range_zero)
+! **************************************************************************************************
+   SUBROUTINE primitive_triples_in_range(mode, der, q_prim, val, val_sum, with_values, nco_a, &
+                                         npgfa, rpgfa, nco_b, npgfb, rpgfb, nco_c, npgfc, rpgfc, &
+                                         dr_pgf, dab, dac, dbc, g_a, g_b)
+      INTEGER, INTENT(IN)                                :: mode
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :, :), &
+         INTENT(INOUT)                                   :: der
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: q_prim
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: val, val_sum
+      LOGICAL, INTENT(IN)                                :: with_values
+      INTEGER, INTENT(IN)                                :: nco_a, npgfa
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: rpgfa
+      INTEGER, INTENT(IN)                                :: nco_b, npgfb
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: rpgfb
+      INTEGER, INTENT(IN)                                :: nco_c, npgfc
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: rpgfc
+      REAL(KIND=dp), INTENT(IN)                          :: dr_pgf, dab, dac, dbc
+      REAL(KIND=dp), DIMENSION(3), INTENT(OUT)           :: g_a, g_b
+
+      INTEGER                                            :: a, a_hi, a_lo, b, c, i_der, ipgf, jpgf, &
+                                                            kpgf
+      REAL(KIND=dp)                                      :: q, s1, s2, s3, s4, s5, s6
+
+      s1 = 0.0_dp
+      s2 = 0.0_dp
+      s3 = 0.0_dp
+      s4 = 0.0_dp
+      s5 = 0.0_dp
+      s6 = 0.0_dp
+      DO ipgf = 1, npgfa
+         a_lo = (ipgf - 1)*nco_a + 1
+         a_hi = ipgf*nco_a
+         DO jpgf = 1, npgfb
+            IF (rpgfa(ipgf) + rpgfb(jpgf) < dab) CYCLE
+            DO kpgf = 1, npgfc
+               IF (rpgfb(jpgf) + rpgfc(kpgf) + dr_pgf < dbc) CYCLE
+               IF (rpgfa(ipgf) + rpgfc(kpgf) + dr_pgf < dac) CYCLE
+               DO c = (kpgf - 1)*nco_c + 1, kpgf*nco_c
+                  DO b = (jpgf - 1)*nco_b + 1, jpgf*nco_b
+                     IF (mode == in_range_zero) THEN
+                        DO i_der = 1, 6
+                           der(a_lo:a_hi, b, c, i_der) = 0.0_dp
+                        END DO
+                        IF (with_values) val(a_lo:a_hi, b, c) = 0.0_dp
+                     ELSE
+                        ! g_j,α += Σ_a Q'_abc ∂_α(a b|c)/∂R_j, also k; Σ_n of the values
+                        DO a = a_lo, a_hi
+                           q = q_prim(a, b, c)
+                           s1 = s1 + q*der(a, b, c, 1)
+                           s2 = s2 + q*der(a, b, c, 2)
+                           s3 = s3 + q*der(a, b, c, 3)
+                           s4 = s4 + q*der(a, b, c, 4)
+                           s5 = s5 + q*der(a, b, c, 5)
+                           s6 = s6 + q*der(a, b, c, 6)
+                        END DO
+                        IF (with_values) THEN
+                           val_sum(a_lo:a_hi, b, c) = val_sum(a_lo:a_hi, b, c) + &
+                                                      val(a_lo:a_hi, b, c)
+                        END IF
+                     END IF
+                  END DO
+               END DO
+            END DO
+         END DO
+      END DO
+      g_a(:) = [s1, s2, s3]
+      g_b(:) = [s4, s5, s6]
+
+   END SUBROUTINE primitive_triples_in_range
+
+! **************************************************************************************************
 !> \brief Three-centre integrals (jk|i) of all atom triples, or of the triples of the given atoms,
 !>        with the basis functions j, k (AO) and i (RI) in the given cells.
 !> \param int_3c integrals, indexed (j, k, i)
@@ -894,5 +1262,104 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE build_3c_integral_block
+
+! **************************************************************************************************
+!> \brief Cells of the image triples of three_centre_integrals_of_atom_triple_images, in its order,
+!>          (μ ν|P) = Σ_{R,S} (μ(atom_j, R) ν(atom_k, S) | P(atom_i, 0)),
+!>        for single triples, e.g. their derivatives with
+!>        three_centre_integral_derivatives_of_atom_triple(cell_j = R, cell_k = S, cell_i = 0).
+!>        The lattice vectors R, S pass the same kind-radius triangle screen.
+!> \param ctx shared context from three_centre_context_create
+!> \param atom_j atom of the AO function μ
+!> \param atom_k atom of the AO function ν
+!> \param atom_i atom of the RI function P, in the reference cell
+!> \param sum_images sum the images along the periodic axes; .FALSE.: R = S = 0 only
+!> \param cells_j R of every image triple, indexed (direction, triple), allocated here
+!> \param cells_k S of every image triple, same layout
+!> \param n_img number of image triples
+! **************************************************************************************************
+   SUBROUTINE three_centre_image_cells_of_atom_triple(ctx, atom_j, atom_k, atom_i, sum_images, &
+                                                      cells_j, cells_k, n_img)
+
+      TYPE(three_centre_context_type), INTENT(IN)        :: ctx
+      INTEGER, INTENT(IN)                                :: atom_j, atom_k, atom_i
+      LOGICAL, INTENT(IN)                                :: sum_images
+      INTEGER, ALLOCATABLE, DIMENSION(:, :), INTENT(OUT) :: cells_j, cells_k
+      INTEGER, INTENT(OUT)                               :: n_img
+
+      INTEGER                                            :: i_R, i_S, ix, iy, iz, n_R, n_S
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: c_j, c_k
+      INTEGER, DIMENSION(3)                              :: R_hi, R_lo, S_hi, S_lo
+      REAL(KIND=dp)                                      :: kind_radius_i, kind_radius_j, &
+                                                            kind_radius_k
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: r_j, r_k
+      REAL(KIND=dp), DIMENSION(3)                        :: ri, rj, rj0, rk, rk0
+
+      kind_radius_i = ctx%basis_i(ctx%kind_of(atom_i))%gto_basis_set%kind_radius
+      kind_radius_j = ctx%basis_j(ctx%kind_of(atom_j))%gto_basis_set%kind_radius
+      kind_radius_k = ctx%basis_k(ctx%kind_of(atom_k))%gto_basis_set%kind_radius
+      ri = pbc(ctx%particle_set(atom_i)%r(1:3), ctx%cell)
+      rj0 = pbc(ctx%particle_set(atom_j)%r(1:3), ctx%cell)
+      rk0 = pbc(ctx%particle_set(atom_k)%r(1:3), ctx%cell)
+      R_lo = 0
+      R_hi = 0
+      S_lo = 0
+      S_hi = 0
+      IF (sum_images) THEN
+         CALL lattice_images_in_range(ctx%cell, rj0 - ri, kind_radius_j + kind_radius_i + ctx%dr_ij, &
+                                      R_lo, R_hi)
+         CALL lattice_images_in_range(ctx%cell, rk0 - ri, kind_radius_k + kind_radius_i + ctx%dr_ik, &
+                                      S_lo, S_hi)
+      END IF
+
+      ! R with |R_j + R − R_i| ≤ r_j + r_i + dr_ij and S with |R_k + S − R_i| ≤ r_k + r_i + dr_ik
+      ALLOCATE (r_j(3, PRODUCT(R_hi - R_lo + 1)), c_j(3, PRODUCT(R_hi - R_lo + 1)))
+      ALLOCATE (r_k(3, PRODUCT(S_hi - S_lo + 1)), c_k(3, PRODUCT(S_hi - S_lo + 1)))
+      n_R = 0
+      DO ix = R_lo(1), R_hi(1)
+      DO iy = R_lo(2), R_hi(2)
+      DO iz = R_lo(3), R_hi(3)
+         rj = rj0 + MATMUL(ctx%hmat, REAL([ix, iy, iz], dp))
+         IF (kind_radius_j + kind_radius_i + ctx%dr_ij < NORM2(rj - ri)) CYCLE
+         n_R = n_R + 1
+         r_j(:, n_R) = rj
+         c_j(:, n_R) = [ix, iy, iz]
+      END DO
+      END DO
+      END DO
+      n_S = 0
+      DO ix = S_lo(1), S_hi(1)
+      DO iy = S_lo(2), S_hi(2)
+      DO iz = S_lo(3), S_hi(3)
+         rk = rk0 + MATMUL(ctx%hmat, REAL([ix, iy, iz], dp))
+         IF (kind_radius_k + kind_radius_i + ctx%dr_ik < NORM2(rk - ri)) CYCLE
+         n_S = n_S + 1
+         r_k(:, n_S) = rk
+         c_k(:, n_S) = [ix, iy, iz]
+      END DO
+      END DO
+      END DO
+
+      ! pairs (R, S) with |R_k + S − R_j − R| ≤ r_j + r_k + dr_jk, R outer, S inner
+      n_img = 0
+      DO i_R = 1, n_R
+         DO i_S = 1, n_S
+            IF (kind_radius_j + kind_radius_k + ctx%dr_jk < NORM2(r_k(:, i_S) - r_j(:, i_R))) CYCLE
+            n_img = n_img + 1
+         END DO
+      END DO
+      ALLOCATE (cells_j(3, n_img), cells_k(3, n_img))
+      n_img = 0
+      DO i_R = 1, n_R
+         DO i_S = 1, n_S
+            IF (kind_radius_j + kind_radius_k + ctx%dr_jk < NORM2(r_k(:, i_S) - r_j(:, i_R))) CYCLE
+            n_img = n_img + 1
+            cells_j(:, n_img) = c_j(:, i_R)
+            cells_k(:, n_img) = c_k(:, i_S)
+         END DO
+      END DO
+      DEALLOCATE (r_j, r_k, c_j, c_k)
+
+   END SUBROUTINE three_centre_image_cells_of_atom_triple
 
 END MODULE ri_rs_three_centre_integrals

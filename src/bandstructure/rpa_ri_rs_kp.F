@@ -66,7 +66,7 @@ CONTAINS
 !>        replaces E^xc by E^EXX in the energies of qs_env and returns E_c^RPA
 !> \param qs_env Quickstep environment containing the converged SCF state.
 !> \param e_c_rpa RPA correlation energy per unit cell (k-points) or of the cell (Γ-point, molecule)
-!> \param calc_forces adds the forces and stress of E^EXX + E_c^RPA - E^xc to qs_env (k-points only)
+!> \param calc_forces adds the forces of E^EXX + E_c^RPA - E^xc to qs_env, and with k-points the stress
 ! **************************************************************************************************
    SUBROUTINE run_ri_rs_rpa(qs_env, e_c_rpa, calc_forces)
       TYPE(qs_environment_type), POINTER                 :: qs_env
@@ -99,10 +99,6 @@ CONTAINS
       eps_gvg_rspace_scf = dft_control%qs_control%eps_gvg_rspace
 
       CALL create_and_init_bs_env(qs_env, qs_env%bs_env, bs_sec, rpa_sec)
-      IF (calc_forces .AND. qs_env%bs_env%gw_implementation /= ri_rs_kp) THEN
-         CALL cp_abort(__LOCATION__, "RI_RS_RPA: forces and stress are implemented only with "// &
-                       "DFT%KPOINTS")
-      END IF
       IF (calc_forces) CALL abort_if_rpa_forces_not_implemented(qs_env, qs_env%bs_env)
       ! MD or optimisation: all geometries use the RI-RS grid and the AUTO_RI basis of the first
       ! geometry, so that energies, forces and stress belong to one energy surface. bs_env is
@@ -112,6 +108,8 @@ CONTAINS
                                                 qs_env%bs_env%ri_rs, qs_env%bs_env%auto_ri, &
                                                 restart_file_name, calc_forces, particle_set, &
                                                 para_env)
+      ! forces of a molecule with AUTO_RI: the eigenpairs of the metric of the AUTO_RI basis are kept
+      qs_env%bs_env%auto_ri%keep_metric_eigenpairs = calc_forces .AND. .NOT. qs_env%bs_env%do_periodic
       CALL create_and_init_bs_env_for_gw(qs_env, qs_env%bs_env, bs_sec, rpa_sec)
 
       SELECT CASE (qs_env%bs_env%gw_implementation)
@@ -119,7 +117,7 @@ CONTAINS
          CALL rpa_calc_ri_rs_kp(qs_env, qs_env%bs_env, calc_forces, e_exx, e_c_rpa)
       CASE (ri_rs_Gamma, ri_rs_non_periodic)
          ! periodic cell at the Γ-point (one k-point) or molecule
-         CALL rpa_calc_ri_rs_gamma(qs_env, qs_env%bs_env, e_exx, e_c_rpa)
+         CALL rpa_calc_ri_rs_gamma(qs_env, qs_env%bs_env, calc_forces, e_exx, e_c_rpa)
       CASE DEFAULT
          CALL cp_abort(__LOCATION__, "RI_RS_RPA cannot be combined with "// &
                        "BANDSTRUCTURE%GW%COHSEX")

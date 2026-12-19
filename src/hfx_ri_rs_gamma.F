@@ -21,22 +21,25 @@
 !>        exact derivative ∂E_x/∂P^σ. With AUTO_RI the φ_P are atom-local contractions
 !>        φ_p = Σ_P U_Pp φ_P of a reference RI basis, fitted to the natural orbitals of P^σ as in
 !>        the RI-RS HFX with k-points (a periodic cell: the k-point case with the k-point Γ only).
-!>        The two top routines are lists of numbered steps: setup_hfx_ri_rs_gamma (once per
-!>        geometry) and hfx_ri_rs_gamma_update_ks (every SCF step). Forces and stress are not
-!>        implemented.
+!>        The three top routines are lists of numbered steps: setup_hfx_ri_rs_gamma (once per
+!>        geometry), hfx_ri_rs_gamma_update_ks (every SCF step) and hfx_ri_rs_gamma_forces_stress
+!>        (nuclear forces and stress).
 ! **************************************************************************************************
 MODULE hfx_ri_rs_gamma
    USE admm_types,                      ONLY: get_admm_env
+   USE atomic_kind_types,               ONLY: atomic_kind_type,&
+                                              get_atomic_kind_set
    USE auto_ri_basis_optimization,      ONLY: create_auto_ri_reference_pool,&
                                               generate_auto_ri_basis
+   USE auto_ri_integrals,               ONLY: optimized_M_regularization
    USE auto_ri_types,                   ONLY: read_auto_ri_input
    USE cell_types,                      ONLY: cell_type
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_add, dbcsr_complete_redistribute, dbcsr_copy, dbcsr_create, dbcsr_desymmetrize, &
-        dbcsr_filter, dbcsr_get_info, dbcsr_p_type, dbcsr_release, dbcsr_set, dbcsr_type, &
-        dbcsr_type_no_symmetry
+        dbcsr_filter, dbcsr_get_info, dbcsr_multiply, dbcsr_p_type, dbcsr_release, dbcsr_set, &
+        dbcsr_type, dbcsr_type_no_symmetry
    USE cp_dbcsr_contrib,                ONLY: dbcsr_dot
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm
    USE cp_fm_diag,                      ONLY: cp_fm_geeig
@@ -73,19 +76,26 @@ MODULE hfx_ri_rs_gamma
    USE physcon,                         ONLY: angstrom
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
+   USE qs_force_types,                  ONLY: qs_force_type
    USE qs_integral_utils,               ONLY: basis_set_list_setup
    USE qs_interactions,                 ONLY: init_interaction_radii_orb_basis
    USE qs_kind_types,                   ONLY: qs_kind_type
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_type
+   USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
+   USE qs_overlap,                      ONLY: build_overlap_force
    USE ri_rs_api,                       ONLY: &
-        add_madelung_exchange_term, auto_ri_basis_from_first_geometry, &
-        build_ri_rs_grid_and_Z_lP_gamma, bytes_per_GB, choose_grid_block_batches, &
-        create_ao_matrix_in_phi_layout, discard_auto_ri_basis_of_first_geometry, &
-        exchange_interaction_in_ri_basis, exchange_matrix_gamma, read_ri_rs_input, &
+        add_madelung_exchange_term, build_ri_rs_grid_and_Z_lP_gamma, bytes_per_GB, &
+        choose_grid_block_batches, create_ao_matrix_in_phi_layout, &
+        discard_auto_ri_basis_of_first_geometry, exchange_energy_derivatives_gamma, &
+        exchange_interaction_forces_gamma, exchange_interaction_in_ri_basis, &
+        exchange_matrix_gamma, forces_from_ao_values_on_grid, &
+        forces_stress_from_fit_coefficients_gamma, grid_and_auto_ri_from_first_geometry, &
+        madelung_scale_strain_derivative, metric_and_interaction_adjoints, read_ri_rs_input, &
         ri_2c_matrix_gamma, ri_rs_first_geometry_type, ri_rs_set_basis_and_parallel_environment, &
-        store_auto_ri_basis_of_first_geometry
+        store_grid_and_auto_ri_of_first_geometry
    USE ri_rs_types,                     ONLY: grid_panel_cache_release
+   USE virial_types,                    ONLY: virial_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -93,7 +103,8 @@ MODULE hfx_ri_rs_gamma
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_ri_rs_gamma'
 
-   PUBLIC :: hfx_ri_rs_gamma_update_ks, hfx_ri_rs_gamma_release_kept_panels
+   PUBLIC :: hfx_ri_rs_gamma_update_ks, hfx_ri_rs_gamma_forces_stress, &
+             hfx_ri_rs_gamma_release_kept_panels
 
    ! Defaults of the negative input values, those of the Γ-only and molecular RI-RS GW:
    ! TIKHONOV, REGULARIZATION_RI (ε of the smooth inverse of the RI metric) and the attenuation
@@ -283,6 +294,274 @@ CONTAINS
    END SUBROUTINE hfx_ri_rs_gamma_update_ks
 
 ! **************************************************************************************************
+!> \brief Nuclear forces of the RI-RS HFX energy of a molecule or at the Γ-point at the fixed
+!>        density matrices P^σ (the change of P^σ is in the energy-weighted density matrix of the
+!>        SCF), with the grid points r_l moving with their atoms,
+!>
+!>          E_x = (f/2) Σ_σ Σ_ll' (D^σ_ll')² B_ll' + (f_0/2) Σ_σ Tr[P^σ S P^σ S],
+!>          D^σ = ϕ P^σ ϕᵀ,   B = Z Ṽ Zᵀ,   Ṽ = M⁺ V M⁺,   f = −α s,   f_0 = α s m.
+!>
+!>        E_x depends on the atoms through ϕ_µ(r_l), Z_lP, M, V and S, and on the cell also through
+!>        f_0 (m = (a + b) ξ − κ). For the stress the grid offsets s_l = r_l − R_A(l) stay fixed
+!>        under a strain, the atoms and their images move with it. Every step of the routine
+!>        carries its formula. The results are added to the forces of the Fock matrix (fock_4c)
+!>        and −dE_x/dε to the virial of the Fock matrix as −pv_fock_4c (as the RI-RS HFX with
+!>        k-points); the virial of the overlap term goes to pv_virial in build_overlap_force.
+!> \param qs_env forces, atoms, overlap and neighbour lists
+!> \param ri_rs_hfx RI-RS HFX data of the current geometry (hfx_ri_rs_gamma_update_ks)
+!> \param rho_ao density matrix P^σ, indexed (spin, 1)
+!> \param hf_fraction fraction α of the HFX
+!> \param potential_parameter interaction v (HF%INTERACTION_POTENTIAL)
+!> \param use_virial the stress tensor is computed
+! **************************************************************************************************
+   SUBROUTINE hfx_ri_rs_gamma_forces_stress(qs_env, ri_rs_hfx, rho_ao, hf_fraction, &
+                                            potential_parameter, use_virial)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(hfx_ri_rs_gamma_type), POINTER                :: ri_rs_hfx
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao
+      REAL(KIND=dp), INTENT(IN)                          :: hf_fraction
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential_parameter
+      LOGICAL, INTENT(IN)                                :: use_virial
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_ri_rs_gamma_forces_stress'
+
+      INTEGER                                            :: handle, iatom, ispin, natom, nspins
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, pan_first, &
+                                                            pan_last
+      REAL(KIND=dp)                                      :: alpha_s, trace_PSPS
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dE_dR
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: virial
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      TYPE(cp_fm_type)                                   :: fm_Phi, gamma_M, gamma_V
+      TYPE(dbcsr_type)                                   :: mat_R, mat_xi, matrix_Phi, P_nosym
+      TYPE(dbcsr_type), ALLOCATABLE, DIMENSION(:)        :: P_phi
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
+      TYPE(virial_type), POINTER                         :: cp2k_virial
+
+      CALL timeset(routineN, handle)
+
+      ! α = 0: E_x = 0
+      IF (hf_fraction == 0.0_dp) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+      CPASSERT(ASSOCIATED(ri_rs_hfx))
+      CPASSERT(ri_rs_hfx%derivative_data_kept)
+      CALL get_qs_env(qs_env, para_env=para_env, natom=natom, force=force, &
+                      atomic_kind_set=atomic_kind_set, virial=cp2k_virial)
+      nspins = SIZE(rho_ao, 1)
+      CPASSERT(nspins == ri_rs_hfx%nspins)
+      alpha_s = hf_fraction*ri_rs_hfx%spin_factor
+      ALLOCATE (dE_dR(3, natom))
+      dE_dR(:, :) = 0.0_dp
+      ! virial = −dE_x/dε (CP2K convention of pv_virial)
+      virial(:, :) = 0.0_dp
+
+      ! 1. P^σ in the layout of ϕ_µ(r_l), as hfx_ri_rs_gamma_update_ks
+      ALLOCATE (P_phi(nspins))
+      DO ispin = 1, nspins
+         CALL dbcsr_create(P_nosym, template=rho_ao(ispin, 1)%matrix, matrix_type=dbcsr_type_no_symmetry)
+         CALL dbcsr_desymmetrize(rho_ao(ispin, 1)%matrix, P_nosym)
+         CALL create_ao_matrix_in_phi_layout(ri_rs_hfx%ri_rs, P_phi(ispin), "P_phi")
+         CALL dbcsr_complete_redistribute(P_nosym, P_phi(ispin))
+         CALL dbcsr_release(P_nosym)
+      END DO
+
+      ! 2. Derivatives of E_x on the grid, f = −α s,
+      !
+      !      Ξ_lµ = ∂E_x/∂ϕ_µ(r_l) = 2 f Σ_σ [(D^σ ∘ B) ϕ P^σ]_lµ
+      !      R_lP = ∂E_x/∂Z_lP     = f Σ_σ [(D^σ ∘ D^σ) Z Ṽ]_lP
+      !      Φ̃_PQ = ∂E_x/∂Ṽ_PQ    = (f/2) Σ_σ [Zᵀ (D^σ ∘ D^σ) Z]_PQ
+      !
+      CALL choose_grid_block_batches(ri_rs_hfx%ri_rs, para_env, pan_first, pan_last, 0.0_dp, &
+                                     keep_all_panels=.TRUE.)
+      CALL exchange_energy_derivatives_gamma(ri_rs_hfx%ri_rs, P_phi, ri_rs_hfx%matrix_V_aux, &
+                                             -alpha_s, ri_rs_hfx%eps_filter, para_env, pan_first, &
+                                             pan_last, ri_rs_hfx%panel_cache, mat_xi, mat_R, &
+                                             matrix_Phi)
+      DEALLOCATE (pan_first, pan_last)
+
+      ! 3. Derivatives with respect to V and the RI metric M, Ṽ = M⁺ V M⁺,
+      !
+      !      Γ^V = M⁺ Φ̃ M⁺,   Γ^M = ∂E_x/∂M  (Daleckii-Krein for the regularized M⁺)
+      !
+      CALL cp_fm_create(fm_Phi, ri_rs_hfx%interaction%matrix_struct)
+      CALL copy_dbcsr_to_fm(matrix_Phi, fm_Phi)
+      CALL metric_and_interaction_adjoints(fm_Phi, ri_rs_hfx%metric_eigenvectors, &
+                                           ri_rs_hfx%metric_eigenvalues, &
+                                           ri_rs_hfx%regularization_metric_inverse, &
+                                           ri_rs_hfx%interaction, gamma_V, gamma_M)
+      CALL cp_fm_release(fm_Phi)
+      CALL dbcsr_release(matrix_Phi)
+
+      ! 4. AO values on the grid (stress: every image of ϕ_µ with its separation from the atom of
+      !    r_l),
+      !
+      !      dE_x/dR_A = Σ_lµ Ξ_lµ ∇ϕ_µ(r_l) (δ_A,A(l) − δ_A,A(µ))
+      !
+      IF (use_virial) THEN
+         CALL forces_from_ao_values_on_grid(ri_rs_hfx%ri_rs, mat_xi, dE_dR, virial)
+      ELSE
+         CALL forces_from_ao_values_on_grid(ri_rs_hfx%ri_rs, mat_xi, dE_dR)
+      END IF
+      CALL dbcsr_release(mat_xi)
+
+      ! 5. Interaction and RI metric (stress: every pair term of the lattice sums with its
+      !    separation, the reciprocal Ewald sums and the strain derivative of κ in V),
+      !
+      !      dE_x/dR_A += Tr[Γ^V dV/dR_A] + Tr[Γ^M dM/dR_A]
+      !
+      IF (use_virial) THEN
+         CALL exchange_interaction_forces_gamma(qs_env, gamma_V, gamma_M, potential_parameter, &
+                                                ri_rs_hfx%ri_rs%ri_metric, ri_rs_hfx%auto_ri, dE_dR, &
+                                                virial)
+      ELSE
+         CALL exchange_interaction_forces_gamma(qs_env, gamma_V, gamma_M, potential_parameter, &
+                                                ri_rs_hfx%ri_rs%ri_metric, ri_rs_hfx%auto_ri, dE_dR)
+      END IF
+      CALL cp_fm_release(gamma_V)
+      CALL cp_fm_release(gamma_M)
+
+      ! 6. Fit coefficients (stress: AO values as in 4. and the three centres of every image
+      !    triple of the three-centre integrals),
+      !
+      !      dE_x/dR_A += Σ_lP R_lP dZ_lP/dR_A
+      !
+      IF (use_virial) THEN
+         CALL forces_stress_from_fit_coefficients_gamma(qs_env, ri_rs_hfx%ri_rs, ri_rs_hfx%auto_ri, &
+                                                        mat_R, dE_dR, virial)
+      ELSE
+         CALL forces_stress_from_fit_coefficients_gamma(qs_env, ri_rs_hfx%ri_rs, ri_rs_hfx%auto_ri, &
+                                                        mat_R, dE_dR)
+      END IF
+      CALL dbcsr_release(mat_R)
+
+      ! 7. G = 0 term through the overlap, f_0 = α s m (its virial in build_overlap_force), and
+      !    the strain derivative of m = (a + b) ξ − κ,
+      !
+      !      dE_x/dR_A += f_0 Σ_σ Tr[P^σ S P^σ dS/dR_A]
+      !      −dE_x/dε  += −(α s/2) Σ_σ Tr[P^σ S P^σ S] dm/dε
+      !
+      IF (ri_rs_hfx%madelung_scale /= 0.0_dp) THEN
+         CALL add_madelung_overlap_forces(qs_env, ri_rs_hfx, rho_ao, &
+                                          alpha_s*ri_rs_hfx%madelung_scale, dE_dR, trace_PSPS)
+         IF (use_virial) THEN
+            virial(:, :) = virial - 0.5_dp*alpha_s*trace_PSPS* &
+                           madelung_scale_strain_derivative(qs_env, potential_parameter)
+         END IF
+      END IF
+
+      DO ispin = 1, nspins
+         CALL dbcsr_release(P_phi(ispin))
+      END DO
+      DEALLOCATE (P_phi)
+
+      ! 8. dE_x/dR_A to the forces of the Fock matrix and −dE_x/dε to the virial of the Fock
+      !    matrix as −pv_fock_4c (complete on every rank, added once)
+      IF (para_env%mepos == 0) THEN
+         CALL get_atomic_kind_set(atomic_kind_set, atom_of_kind=atom_of_kind, kind_of=kind_of)
+         DO iatom = 1, natom
+            force(kind_of(iatom))%fock_4c(:, atom_of_kind(iatom)) = &
+               force(kind_of(iatom))%fock_4c(:, atom_of_kind(iatom)) + dE_dR(:, iatom)
+         END DO
+         DEALLOCATE (atom_of_kind, kind_of)
+         IF (use_virial) cp2k_virial%pv_fock_4c(:, :) = cp2k_virial%pv_fock_4c - virial
+      END IF
+      DEALLOCATE (dE_dR)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE hfx_ri_rs_gamma_forces_stress
+
+! **************************************************************************************************
+!> \brief Forces of the G = 0 term of the exchange, E_0 = (f_0/2) Σ_σ Tr[P^σ S P^σ S], through
+!>        the overlap: dE_0/dR_A = f_0 Σ_σ Tr[P^σ S P^σ dS/dR_A] = −Tr[W dS/dR_A] with
+!>        W = −f_0 Σ_σ P^σ S P^σ (build_overlap_force)
+!> \param qs_env overlap and its neighbour list (AUX_FIT with ADMM)
+!> \param ri_rs_hfx RI-RS HFX data, ADMM or not
+!> \param rho_ao density matrix P^σ, indexed (spin, 1)
+!> \param factor f_0 = α s m
+!> \param dE_dR dE/dR_A, indexed (Cartesian direction, atom); the term is added, complete on
+!>        every rank on return
+!> \param trace_PSPS Σ_σ Tr[P^σ S P^σ S]
+! **************************************************************************************************
+   SUBROUTINE add_madelung_overlap_forces(qs_env, ri_rs_hfx, rho_ao, factor, dE_dR, trace_PSPS)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(hfx_ri_rs_gamma_type), POINTER                :: ri_rs_hfx
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao
+      REAL(KIND=dp), INTENT(IN)                          :: factor
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: dE_dR
+      REAL(KIND=dp), INTENT(OUT)                         :: trace_PSPS
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'add_madelung_overlap_forces'
+
+      CHARACTER(LEN=7)                                   :: ao_basis_type
+      INTEGER                                            :: handle, ispin
+      REAL(KIND=dp)                                      :: trace_spin
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: overlap_force
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s
+      TYPE(dbcsr_type)                                   :: P_nosym, PS, PSP, S_nosym, W, W_upper
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab
+
+      CALL timeset(routineN, handle)
+
+      NULLIFY (sab)
+      IF (ri_rs_hfx%admm) THEN
+         ao_basis_type = "AUX_FIT"
+         CALL get_admm_env(qs_env%admm_env, matrix_s_aux_fit_kp=matrix_s, sab_aux_fit=sab)
+      ELSE
+         ao_basis_type = "ORB"
+         CALL get_qs_env(qs_env, matrix_s_kp=matrix_s, sab_orb=sab)
+      END IF
+      CALL get_qs_env(qs_env, para_env=para_env)
+
+      ! W = −f_0 Σ_σ P^σ S P^σ without symmetry, and Σ_σ Tr[P^σ S P^σ S]
+      CALL dbcsr_create(S_nosym, template=rho_ao(1, 1)%matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL dbcsr_desymmetrize(matrix_s(1, 1)%matrix, S_nosym)
+      CALL dbcsr_create(P_nosym, template=S_nosym)
+      CALL dbcsr_create(PS, template=S_nosym)
+      CALL dbcsr_create(PSP, template=S_nosym)
+      CALL dbcsr_create(W, template=S_nosym)
+      trace_PSPS = 0.0_dp
+      DO ispin = 1, SIZE(rho_ao, 1)
+         CALL dbcsr_desymmetrize(rho_ao(ispin, 1)%matrix, P_nosym)
+         CALL dbcsr_multiply("N", "N", 1.0_dp, P_nosym, S_nosym, 0.0_dp, PS)
+         CALL dbcsr_multiply("N", "N", 1.0_dp, PS, P_nosym, 0.0_dp, PSP)
+         CALL dbcsr_add(W, PSP, 1.0_dp, -factor)
+         CALL dbcsr_dot(PSP, S_nosym, trace_spin)
+         trace_PSPS = trace_PSPS + trace_spin
+      END DO
+      CALL dbcsr_release(P_nosym)
+      CALL dbcsr_release(PS)
+      CALL dbcsr_release(PSP)
+      CALL dbcsr_release(S_nosym)
+
+      ! upper triangle on the blocks of S, then −Tr[W dS/dR_A]
+      CALL dbcsr_create(W_upper, template=matrix_s(1, 1)%matrix)
+      CALL dbcsr_complete_redistribute(W, W_upper)
+      CALL dbcsr_release(W)
+      CALL dbcsr_create(W, template=matrix_s(1, 1)%matrix)
+      CALL dbcsr_copy(W, matrix_s(1, 1)%matrix)
+      CALL dbcsr_set(W, 0.0_dp)
+      CALL dbcsr_copy(W, W_upper, keep_sparsity=.TRUE.)
+      CALL dbcsr_release(W_upper)
+      ALLOCATE (overlap_force(3, SIZE(dE_dR, 2)))
+      overlap_force(:, :) = 0.0_dp
+      CALL build_overlap_force(qs_env%ks_env, overlap_force, TRIM(ao_basis_type), TRIM(ao_basis_type), &
+                               sab, matrix_p=W)
+      CALL dbcsr_release(W)
+      CALL para_env%sum(overlap_force)
+      dE_dR(:, :) = dE_dR + overlap_force
+      DEALLOCATE (overlap_force)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE add_madelung_overlap_forces
+
+! **************************************************************************************************
 !> \brief Releases the panels Z_p Ṽ Zᵀ that the RI-RS HFX without k-points keeps between its
 !>        exchange builds, so that a post-SCF RI-RS step (GW, RPA) plans its grid batches with
 !>        that memory. The next exchange build finds the cache empty and fills it again.
@@ -338,7 +617,7 @@ CONTAINS
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_struct_type), POINTER                   :: ri_struct
       TYPE(cp_fm_type), ALLOCATABLE, DIMENSION(:, :)     :: fm_M
-      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s, matrix_w
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
@@ -360,8 +639,15 @@ CONTAINS
       ri_rs_hfx%admm = dft_control%do_admm
 
       ! 1. Input section DFT%XC%HF%RI_RS and the RI metric m: erfc(ω_RI r)/r for periodic cells,
-      !    θ(R_c − r)/r for molecules
-      CALL read_hfx_ri_rs_gamma_section(ri_rs_section, periodic, ri_rs_hfx, ri_metric)
+      !    θ(R_c − r)/r for molecules; the RI-RS grid (relative to the atoms) and the AUTO_RI
+      !    contraction of the first geometry of the run, if stored, so that all geometries of an
+      !    MD, optimisation or finite-difference run belong to one energy surface. The
+      !    energy-weighted density matrix exists if the run computes forces (qs_energies_init).
+      NULLIFY (matrix_w)
+      CALL get_qs_env(qs_env, matrix_w_kp=matrix_w)
+      CALL read_hfx_ri_rs_gamma_section(ri_rs_section, periodic, ri_rs_hfx, ri_metric, &
+                                        first_geometry, ASSOCIATED(matrix_w), particle_set, &
+                                        para_env)
 
       ! 2. AO basis ϕ_µ (AUX_FIT with ADMM) and RI basis φ_P (RI_AUX; with AUTO_RI the reference
       !    basis, created here if not given), the ranks and the geometry
@@ -404,10 +690,11 @@ CONTAINS
       ! tie rule of the grid selection as in the Γ-only RI-RS GW (grids copied to translated images)
       ri_rs_hfx%ri_rs%grid_opt%reproducible_ties = periodic
 
-      ! 3. AUTO_RI: contraction U_Pp of the first geometry, or fitted to the natural orbitals of
-      !    P^σ (natural_orbitals_gamma), φ_p = Σ_P U_Pp φ_P
+      ! 3. AUTO_RI: contraction U_Pp of the first geometry (step 1), or fitted to the natural
+      !    orbitals of P^σ (natural_orbitals_gamma), φ_p = Σ_P U_Pp φ_P
       IF (ri_rs_hfx%auto_ri%enabled) THEN
-         CALL auto_ri_basis_from_first_geometry(first_geometry, ri_rs_hfx%ri_rs, ri_rs_hfx%auto_ri)
+         ! forces of a molecule: the eigenpairs of the AUTO_RI metric are kept
+         ri_rs_hfx%auto_ri%keep_metric_eigenpairs = ri_rs_hfx%ri_rs%forces_in_run .AND. .NOT. periodic
          CALL auto_ri_basis_from_natural_orbitals(qs_env, ri_rs_hfx, matrix_s, rho_ao, periodic)
          ri_rs_hfx%n_RI = SUM(ri_rs_hfx%auto_ri%sizes_opt_RI)
       ELSE
@@ -430,9 +717,24 @@ CONTAINS
          ALLOCATE (fm_M(1, 1))
          CALL cp_fm_create(fm_M(1, 1), ri_struct)
          CALL cp_fm_to_fm(ri_rs_hfx%auto_ri%M_pq_inv, fm_M(1, 1))
+         IF (ri_rs_hfx%ri_rs%forces_in_run) THEN
+            ! forces: M X = M_AA X diag(λ), M⁺ = X diag(λ/(λ² + µ²)) Xᵀ
+            CALL cp_fm_create(ri_rs_hfx%metric_eigenvectors, ri_struct)
+            CALL cp_fm_to_fm(ri_rs_hfx%auto_ri%M_pq_eigenvectors, ri_rs_hfx%metric_eigenvectors)
+            ALLOCATE (ri_rs_hfx%metric_eigenvalues, SOURCE=ri_rs_hfx%auto_ri%M_pq_eigenvalues)
+            ri_rs_hfx%regularization_metric_inverse = optimized_M_regularization
+         END IF
       ELSE
          CALL ri_2c_matrix_gamma(qs_env, fm_M, ri_struct, ri_metric, ri_rs_hfx%auto_ri)
-         CALL fm_regularized_metric_inverse(fm_M(1, 1), ri_rs_hfx%regularization_RI)
+         IF (ri_rs_hfx%ri_rs%forces_in_run) THEN
+            ! forces: M = U diag(λ) Uᵀ kept (hfx_ri_rs_gamma_forces_stress)
+            CALL fm_regularized_metric_inverse(fm_M(1, 1), ri_rs_hfx%regularization_RI, &
+                                               eigenvectors=ri_rs_hfx%metric_eigenvectors, &
+                                               eigenvalues=ri_rs_hfx%metric_eigenvalues)
+            ri_rs_hfx%regularization_metric_inverse = ri_rs_hfx%regularization_RI
+         ELSE
+            CALL fm_regularized_metric_inverse(fm_M(1, 1), ri_rs_hfx%regularization_RI)
+         END IF
       END IF
       CALL cp_fm_struct_release(ri_struct)
 
@@ -447,18 +749,31 @@ CONTAINS
       !
       !      Ṽ = M⁺ V M⁺
       !
-      CALL exchange_interaction_in_ri_basis(qs_env, fm_M(1, 1), potential_parameter, &
-                                            ri_rs_hfx%auto_ri, ri_rs_hfx%ri_rs%mat_Z_lP, &
-                                            ri_rs_hfx%matrix_V_aux, ri_rs_hfx%madelung_scale, unit_nr)
+      IF (ALLOCATED(ri_rs_hfx%metric_eigenvalues)) THEN
+         ! forces: V before M⁺ V M⁺ kept
+         CALL exchange_interaction_in_ri_basis(qs_env, fm_M(1, 1), potential_parameter, &
+                                               ri_rs_hfx%auto_ri, ri_rs_hfx%ri_rs%mat_Z_lP, &
+                                               ri_rs_hfx%matrix_V_aux, ri_rs_hfx%madelung_scale, &
+                                               unit_nr, interaction=ri_rs_hfx%interaction)
+         ri_rs_hfx%derivative_data_kept = .TRUE.
+      ELSE
+         CALL exchange_interaction_in_ri_basis(qs_env, fm_M(1, 1), potential_parameter, &
+                                               ri_rs_hfx%auto_ri, ri_rs_hfx%ri_rs%mat_Z_lP, &
+                                               ri_rs_hfx%matrix_V_aux, ri_rs_hfx%madelung_scale, &
+                                               unit_nr)
+      END IF
       ri_rs_hfx%V_aux_built = .TRUE.
       CALL dbcsr_filter(ri_rs_hfx%matrix_V_aux, ri_rs_hfx%eps_filter)
       CALL cp_fm_release(fm_M)
 
       ! 7. Panels of grid rows for the exchange builds (kept in ri_rs), with room for keeping all
-      !    panels Z_p Ṽ Zᵀ if it fits, and the AUTO_RI basis of the first geometry for the later ones
+      !    panels Z_p Ṽ Zᵀ if it fits; the RI-RS grid and the AUTO_RI basis of the first geometry
+      !    are kept for the later ones (no restart file)
       CALL choose_grid_block_batches(ri_rs_hfx%ri_rs, para_env, pan_first, pan_last, 0.0_dp, &
                                      keep_all_panels=.TRUE., n_panels_plain=n_panels_plain)
-      CALL store_auto_ri_basis_of_first_geometry(first_geometry, ri_rs_hfx%auto_ri)
+      CALL store_grid_and_auto_ri_of_first_geometry(first_geometry, ri_rs_hfx%ri_rs, &
+                                                    ri_rs_hfx%auto_ri, particle_set, para_env, &
+                                                    "HF_RI_RS", write_file=.FALSE.)
 
       ri_rs_hfx%time_setup = m_walltime() - t_start
       IF (unit_nr > 0) THEN
@@ -580,12 +895,22 @@ CONTAINS
 !> \param periodic the cell has a periodic direction
 !> \param ri_rs_hfx RI-RS HFX data; input values on exit
 !> \param ri_metric RI metric m
+!> \param first_geometry RI-RS grid and AUTO_RI basis of the first geometry of the run
+!> \param forces_in_this_geometry this geometry computes forces
+!> \param particle_set atoms of the run
+!> \param para_env ranks of the run
 ! **************************************************************************************************
-   SUBROUTINE read_hfx_ri_rs_gamma_section(ri_rs_section, periodic, ri_rs_hfx, ri_metric)
+   SUBROUTINE read_hfx_ri_rs_gamma_section(ri_rs_section, periodic, ri_rs_hfx, ri_metric, &
+                                           first_geometry, forces_in_this_geometry, &
+                                           particle_set, para_env)
       TYPE(section_vals_type), POINTER                   :: ri_rs_section
       LOGICAL, INTENT(IN)                                :: periodic
       TYPE(hfx_ri_rs_gamma_type), POINTER                :: ri_rs_hfx
       TYPE(coulomb_operator_type), INTENT(OUT)           :: ri_metric
+      TYPE(ri_rs_first_geometry_type), INTENT(INOUT)     :: first_geometry
+      LOGICAL, INTENT(IN)                                :: forces_in_this_geometry
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(mp_para_env_type), POINTER                    :: para_env
 
       LOGICAL                                            :: explicit
       TYPE(section_vals_type), POINTER                   :: auto_ri_section
@@ -612,6 +937,10 @@ CONTAINS
       CALL section_vals_val_get(ri_rs_section, "REGULARIZATION_RI", &
                                 r_val=ri_rs_hfx%regularization_RI)
       IF (ri_rs_hfx%regularization_RI < 0.0_dp) ri_rs_hfx%regularization_RI = default_regularization_ri
+      ! grid and AUTO_RI contraction of the first geometry before the keywords of the grid, which
+      ! they fix at the later geometries
+      CALL grid_and_auto_ri_from_first_geometry(first_geometry, ri_rs_hfx%ri_rs, ri_rs_hfx%auto_ri, &
+                                                "", forces_in_this_geometry, particle_set, para_env)
       CALL read_ri_rs_input(ri_rs_hfx%ri_rs, ri_rs_section)
       IF (ri_rs_hfx%ri_rs%tikhonov < 0.0_dp) ri_rs_hfx%ri_rs%tikhonov = default_tikhonov
 

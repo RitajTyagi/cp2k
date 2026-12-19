@@ -38,14 +38,9 @@ MODULE ri_rs_gamma_exchange
    USE auto_ri_types,                        ONLY: auto_ri_contract_ri_matrix,&
                                                    auto_ri_type
    USE cell_types,                           ONLY: cell_type
-   USE cp_dbcsr_api,                         ONLY: dbcsr_add,&
-                                                   dbcsr_create,&
-                                                   dbcsr_distribution_type,&
-                                                   dbcsr_multiply,&
-                                                   dbcsr_p_type,&
-                                                   dbcsr_release,&
-                                                   dbcsr_type,&
-                                                   dbcsr_type_no_symmetry
+   USE cp_dbcsr_api,                         ONLY: &
+        dbcsr_add, dbcsr_copy, dbcsr_create, dbcsr_distribution_type, dbcsr_multiply, &
+        dbcsr_p_type, dbcsr_release, dbcsr_scale, dbcsr_set, dbcsr_type, dbcsr_type_no_symmetry
    USE cp_dbcsr_operations,                  ONLY: copy_fm_to_dbcsr
    USE cp_fm_basic_linalg,                   ONLY: cp_fm_scale,&
                                                    cp_fm_scale_and_add
@@ -82,6 +77,9 @@ MODULE ri_rs_gamma_exchange
    USE ri_rs_gamma_dbcsr_matrices,           ONLY: contract_grid_block_batches,&
                                                    create_square_dbcsr_distribution,&
                                                    release_dbcsr_distribution_and_matrices
+   USE ri_rs_gamma_forces_stress,            ONLY: forces_from_reciprocal_ewald_sum,&
+                                                   forces_from_two_centre_matrix,&
+                                                   ri_matrix_to_reference_basis
    USE ri_rs_kp_metric_and_coulomb_matrices, ONLY: charges_of_ri_functions
    USE ri_rs_types,                          ONLY: grid_panel_cache_type,&
                                                    ri_rs_env
@@ -93,7 +91,9 @@ MODULE ri_rs_gamma_exchange
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_gamma_exchange'
 
    PUBLIC :: exchange_interaction_in_ri_basis, exchange_matrix_gamma, add_madelung_exchange_term, &
-             create_ao_matrix_in_phi_layout, madelung_constant_3d
+             create_ao_matrix_in_phi_layout, madelung_constant_3d, &
+             exchange_energy_derivatives_gamma, exchange_interaction_forces_gamma, &
+             madelung_scale_strain_derivative
 
    ! Range of the erfc(ω r)/r lattice sums (short-range interaction, real-space Ewald part):
    ! images with erfc(ω r)/r below this value are left out
@@ -139,9 +139,11 @@ CONTAINS
 !>        that is not in V: 3D the whole G = 0 term, 2D the constant κ = v₀(0)/A of the G_∥ = 0
 !>        term v₀(Δz)/A, zero for 1D cells and molecules
 !> \param unit_nr output unit (> 0 on the writing rank)
+!> \param interaction V (with AUTO_RI V_pq) before M⁺ V M⁺, created here (optional, forces)
 ! **************************************************************************************************
    SUBROUTINE exchange_interaction_in_ri_basis(qs_env, metric_inverse, potential, auto_ri, &
-                                               mat_Z_lP, matrix_V_aux, madelung_scale, unit_nr)
+                                               mat_Z_lP, matrix_V_aux, madelung_scale, unit_nr, &
+                                               interaction)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(cp_fm_type), INTENT(IN)                       :: metric_inverse
       TYPE(coulomb_operator_type), INTENT(IN)            :: potential
@@ -150,6 +152,7 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(OUT)                      :: matrix_V_aux
       REAL(KIND=dp), INTENT(OUT)                         :: madelung_scale
       INTEGER, INTENT(IN)                                :: unit_nr
+      TYPE(cp_fm_type), INTENT(INOUT), OPTIONAL          :: interaction
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'exchange_interaction_in_ri_basis'
 
@@ -285,6 +288,11 @@ CONTAINS
          CALL cp_fm_to_fm(fm_V_opt, fm_V(1, 1))
          CALL cp_fm_release(fm_V_opt)
          CALL cp_fm_struct_release(struct_V)
+      END IF
+
+      IF (PRESENT(interaction)) THEN
+         CALL cp_fm_create(interaction, metric_inverse%matrix_struct)
+         CALL cp_fm_to_fm(fm_V(1, 1), interaction)
       END IF
 
       ! Ṽ = M⁺ V M⁺, copied to the column layout of Z_lP
@@ -475,6 +483,241 @@ CONTAINS
    END SUBROUTINE exchange_matrix_gamma
 
 ! **************************************************************************************************
+!> \brief Derivatives of the exchange energy on the grid of exchange_matrix_gamma,
+!>          E_x = (f/2) Σ_i Σ_ll' (D_i)²_ll' B_ll',   D_i = ϕ P_i ϕᵀ,   B = Z Ṽ Zᵀ,
+!>        at fixed density matrices P_i, with respect to the AO values, the fit coefficients and Ṽ:
+!>
+!>          Ξ_lµ = ∂E_x/∂ϕ_µ(r_l) = 2 f Σ_i [(D_i ∘ B) ϕ P_i]_lµ      (pattern of ϕ)
+!>          R_lP = ∂E_x/∂Z_lP     = f Σ_i [(D_i ∘ D_i) Z Ṽ]_lP       (pattern of Z)
+!>          Φ̃_PQ = ∂E_x/∂Ṽ_PQ    = (f/2) Σ_i [Zᵀ (D_i ∘ D_i) Z]_PQ
+!>
+!>        Ξ from one exchange-type pass over the grid panels for all P_i (the kept panels Z_p Ṽ Zᵀ
+!>        of the SCF), R and Φ̃ from one pass per P_i with the panels of D_i ∘ D_i
+!>        (contract_grid_block_batches, half-contracted products). E_x = ¼ Σ Ξ ϕ = ½ Σ R Z =
+!>        Tr[Φ̃ Ṽ].
+!> \param ri_rs grid, ϕ_µ(r_l) and Z_lP
+!> \param matrix_P P_i, AO x AO in the layout of create_ao_matrix_in_phi_layout (one or two)
+!> \param matrix_V_aux Ṽ in the column layout of Z_lP
+!> \param factor f (sign, spin factor and fraction of exact exchange)
+!> \param eps_filter filter threshold of the DBCSR multiplications
+!> \param para_env ranks of the matrices
+!> \param pan_first first grid row block of every panel (choose_grid_block_batches)
+!> \param pan_last last grid row block of every panel
+!> \param panel_cache panels Z_p Ṽ Zᵀ kept by exchange_matrix_gamma
+!> \param mat_xi Ξ, created here with the pattern of ϕ
+!> \param mat_R R, created here with the pattern of Z
+!> \param matrix_Phi Φ̃, created here in the layout of Ṽ
+! **************************************************************************************************
+   SUBROUTINE exchange_energy_derivatives_gamma(ri_rs, matrix_P, matrix_V_aux, factor, eps_filter, &
+                                                para_env, pan_first, pan_last, panel_cache, &
+                                                mat_xi, mat_R, matrix_Phi)
+      TYPE(ri_rs_env), INTENT(INOUT)                     :: ri_rs
+      TYPE(dbcsr_type), DIMENSION(:), INTENT(INOUT), &
+         TARGET                                          :: matrix_P
+      TYPE(dbcsr_type), INTENT(INOUT), TARGET            :: matrix_V_aux
+      REAL(KIND=dp), INTENT(IN)                          :: factor, eps_filter
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: pan_first, pan_last
+      TYPE(grid_panel_cache_type), INTENT(INOUT)         :: panel_cache
+      TYPE(dbcsr_type), INTENT(OUT), TARGET              :: mat_xi, mat_R
+      TYPE(dbcsr_type), INTENT(OUT)                      :: matrix_Phi
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'exchange_energy_derivatives_gamma'
+
+      INTEGER                                            :: handle, i
+      TYPE(dbcsr_p_type), ALLOCATABLE, DIMENSION(:)      :: K_p, P_p, R_p, V_p, xi_p
+      TYPE(dbcsr_type), ALLOCATABLE, DIMENSION(:), &
+         TARGET                                          :: matrix_K
+      TYPE(dbcsr_type), TARGET                           :: matrix_Phi_i
+
+      CALL timeset(routineN, handle)
+
+      ! Ξ = 2 Σ_i H_i P_i |_ϕ,   H_i = f (D_i ∘ B) ϕ   (the exchange matrices K_i are not used)
+      CALL dbcsr_create(mat_xi, template=ri_rs%mat_phi_mu_l, name="Xi")
+      CALL dbcsr_copy(mat_xi, ri_rs%mat_phi_mu_l)
+      CALL dbcsr_set(mat_xi, 0.0_dp)
+      ALLOCATE (matrix_K(SIZE(matrix_P)), K_p(SIZE(matrix_P)), P_p(SIZE(matrix_P)), &
+                xi_p(SIZE(matrix_P)))
+      DO i = 1, SIZE(matrix_P)
+         CALL create_ao_matrix_in_phi_layout(ri_rs, matrix_K(i), "K_phi")
+         K_p(i)%matrix => matrix_K(i)
+         P_p(i)%matrix => matrix_P(i)
+         xi_p(i)%matrix => mat_xi
+      END DO
+      CALL contract_grid_block_batches(L_A=ri_rs%mat_phi_mu_l, M_A=matrix_P, &
+                                       L_B=ri_rs%mat_Z_lP, M_B=matrix_V_aux, &
+                                       L_out=ri_rs%mat_phi_mu_l, mat_out=K_p, &
+                                       scale=factor, eps=eps_filter, para_env=para_env, &
+                                       pan_first=pan_first, pan_last=pan_last, &
+                                       lb_eq_la=.FALSE., lout_eq_la=.TRUE., zero_out=.TRUE., &
+                                       cache=panel_cache, M_half=P_p, mat_half=xi_p)
+      CALL dbcsr_scale(mat_xi, 2.0_dp)
+      DO i = 1, SIZE(matrix_P)
+         CALL dbcsr_release(matrix_K(i))
+      END DO
+      DEALLOCATE (matrix_K, K_p, P_p, xi_p)
+
+      ! R = Σ_i H_i Ṽ |_Z,   H_i = f (D_i ∘ D_i) Z,   Φ̃ = ½ Σ_i f Zᵀ (D_i ∘ D_i) Z
+      CALL dbcsr_create(mat_R, template=ri_rs%mat_Z_lP, name="R")
+      CALL dbcsr_copy(mat_R, ri_rs%mat_Z_lP)
+      CALL dbcsr_set(mat_R, 0.0_dp)
+      CALL dbcsr_create(matrix_Phi, template=matrix_V_aux, name="Phi")
+      CALL dbcsr_create(matrix_Phi_i, template=matrix_V_aux, name="Phi_i")
+      ALLOCATE (K_p(1), V_p(1), R_p(1))
+      K_p(1)%matrix => matrix_Phi_i
+      V_p(1)%matrix => matrix_V_aux
+      R_p(1)%matrix => mat_R
+      DO i = 1, SIZE(matrix_P)
+         CALL contract_grid_block_batches(L_A=ri_rs%mat_phi_mu_l, M_A=matrix_P(i:i), &
+                                          L_B=ri_rs%mat_phi_mu_l, M_B=matrix_P(i), &
+                                          L_out=ri_rs%mat_Z_lP, mat_out=K_p, &
+                                          scale=factor, eps=eps_filter, para_env=para_env, &
+                                          pan_first=pan_first, pan_last=pan_last, &
+                                          lb_eq_la=.TRUE., lout_eq_la=.FALSE., zero_out=.TRUE., &
+                                          mb_eq_ma=.TRUE., M_half=V_p, mat_half=R_p)
+         CALL dbcsr_add(matrix_Phi, matrix_Phi_i, 1.0_dp, 0.5_dp)
+      END DO
+      CALL dbcsr_release(matrix_Phi_i)
+      DEALLOCATE (K_p, V_p, R_p)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE exchange_energy_derivatives_gamma
+
+! **************************************************************************************************
+!> \brief Forces of an energy E(V, M) through the interaction V and the RI metric M of
+!>        exchange_interaction_in_ri_basis and setup of the RI-RS HFX without k-points, from
+!>        Γ^V = ∂E/∂V and Γ^M = ∂E/∂M (metric_and_interaction_adjoints): every two-centre term of
+!>        V and of M = Σ_T (P|m|Q T) with the derivative integrals of its values, the reciprocal
+!>        Ewald sums of a 3D cell with their derivatives; with AUTO_RI the derivatives
+!>        Γ_ref = U Γ Uᵀ of the reference functions (frozen U). κ c_P c_Q and the Madelung
+!>        constant do not depend on the atoms; the virial has the strain derivative of κ in
+!>        −κ c_P c_Q, −dE/dε = (dκ/dε) cᵀ Γ^V_ref c (g0_term_strain_derivatives). The Ewald
+!>        splitting η of the 3D Coulomb interaction is held fixed (V does not depend on it).
+!> \param qs_env cell, atoms and the RI_AUX basis
+!> \param gamma_V Γ^V in the RI basis of the fit
+!> \param gamma_M Γ^M in the RI basis of the fit
+!> \param potential interaction (HF%INTERACTION_POTENTIAL)
+!> \param ri_metric RI metric m
+!> \param auto_ri AUTO_RI basis, if enabled
+!> \param dE_dR dE/dR_A, indexed (Cartesian direction, atom); the terms are added, complete on
+!>        every rank on return
+!> \param virial -dE/dε (CP2K convention of pv_virial); the terms are added, complete on every
+!>        rank on return
+! **************************************************************************************************
+   SUBROUTINE exchange_interaction_forces_gamma(qs_env, gamma_V, gamma_M, potential, ri_metric, &
+                                                auto_ri, dE_dR, virial)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(cp_fm_type), INTENT(IN)                       :: gamma_V, gamma_M
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential, ri_metric
+      TYPE(auto_ri_type), INTENT(IN)                     :: auto_ri
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: dE_dR
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(INOUT), &
+         OPTIONAL                                        :: virial
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'exchange_interaction_forces_gamma'
+
+      INTEGER                                            :: handle, n_periodic
+      LOGICAL                                            :: use_V_pq
+      REAL(KIND=dp)                                      :: charge_gamma_charge, eta, kappa, &
+                                                            scale_coulomb, scale_long_range
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: d_kappa, d_madelung_scale
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(coulomb_operator_type)                        :: coulomb
+      TYPE(cp_fm_type)                                   :: gamma_M_ref, gamma_V_ref
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, cell=cell)
+      n_periodic = COUNT(cell%perd /= 0)
+
+      ! v(r) = a/r + b erf(ω r)/r, as exchange_interaction_in_ri_basis
+      scale_coulomb = 1.0_dp
+      scale_long_range = 0.0_dp
+      SELECT CASE (potential%potential_type)
+      CASE (do_potential_coulomb, do_potential_truncated)
+      CASE (do_potential_short)
+         scale_long_range = -1.0_dp
+      CASE (do_potential_mix_cl)
+         scale_coulomb = potential%scale_coulomb
+         scale_long_range = potential%scale_longrange
+      CASE DEFAULT
+         CPABORT("RI-RS exchange without k-points: unknown POTENTIAL_TYPE")
+      END SELECT
+      use_V_pq = auto_ri%enabled .AND. n_periodic == 0 .AND. &
+                 potential%potential_type == do_potential_coulomb
+
+      ! AUTO_RI: Γ_ref = U Γ Uᵀ of the reference functions
+      IF (auto_ri%enabled) THEN
+         CALL ri_matrix_to_reference_basis(auto_ri, gamma_V, gamma_V_ref)
+         CALL ri_matrix_to_reference_basis(auto_ri, gamma_M, gamma_M_ref)
+      ELSE
+         CALL cp_fm_create(gamma_V_ref, gamma_V%matrix_struct)
+         CALL cp_fm_to_fm(gamma_V, gamma_V_ref)
+         CALL cp_fm_create(gamma_M_ref, gamma_M%matrix_struct)
+         CALL cp_fm_to_fm(gamma_M, gamma_M_ref)
+      END IF
+
+      ! metric M_PQ = Σ_T (P|m|Q T)
+      CALL forces_from_two_centre_matrix(qs_env, gamma_M_ref, ri_metric, 1.0_dp, dE_dR, virial)
+
+      ! interaction, the terms of exchange_interaction_in_ri_basis
+      IF (use_V_pq) THEN
+         ! V_pq = Σ_PQ U_Pp (P|1/r|Q) U_Qq
+         coulomb%potential_type = do_potential_coulomb
+         CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, coulomb, 1.0_dp, dE_dR, virial)
+      ELSE IF (potential%potential_type == do_potential_truncated) THEN
+         ! V_PQ = Σ_T (P|θ(R_c − r)/r|Q T)
+         CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, potential, 1.0_dp, dE_dR, virial)
+      ELSE IF (n_periodic == 0) THEN
+         ! V_PQ = (a + b) (P|1/r|Q) − b (P|erfc(ω r)/r|Q)
+         IF (ABS(scale_coulomb + scale_long_range) > eps_long_range_weight) THEN
+            coulomb%potential_type = do_potential_coulomb
+            CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, coulomb, &
+                                               scale_coulomb + scale_long_range, dE_dR, virial)
+         END IF
+         IF (scale_long_range /= 0.0_dp) THEN
+            CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, erfc_operator(potential%omega), &
+                                               -scale_long_range, dE_dR, virial)
+         END IF
+      ELSE IF (ABS(scale_coulomb + scale_long_range) <= eps_long_range_weight) THEN
+         ! V_PQ = a Σ_T (P|erfc(ω r)/r|Q T)
+         CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, erfc_operator(potential%omega), &
+                                            scale_coulomb, dE_dR, virial)
+      ELSE IF (n_periodic == 3) THEN
+         ! V = a V^C + b V^erf(ω), V^C = Σ_T (P|erfc(η r)/r|Q T) + V^erf(η)
+         IF (scale_coulomb /= 0.0_dp) THEN
+            eta = ewald_eta_factor*SQRT(pi)/ABS(det_3x3(cell%hmat))**(1.0_dp/3.0_dp)
+            CALL forces_from_two_centre_matrix(qs_env, gamma_V_ref, erfc_operator(eta), &
+                                               scale_coulomb, dE_dR, virial)
+            CALL forces_from_reciprocal_ewald_sum(qs_env, gamma_V_ref, eta, scale_coulomb, dE_dR, &
+                                                  virial)
+         END IF
+         IF (scale_long_range /= 0.0_dp) THEN
+            CALL forces_from_reciprocal_ewald_sum(qs_env, gamma_V_ref, potential%omega, &
+                                                  scale_long_range, dE_dR, virial)
+         END IF
+      ELSE
+         CPABORT("RI-RS exchange without k-points: interaction not available")
+      END IF
+
+      ! virial of −κ c_P c_Q in V: −dE/dε = (dκ/dε) cᵀ Γ^V_ref c
+      IF (PRESENT(virial) .AND. .NOT. use_V_pq) THEN
+         CALL g0_term_strain_derivatives(cell, potential, kappa, d_kappa, d_madelung_scale)
+         IF (kappa /= 0.0_dp) THEN
+            charge_gamma_charge = charge_quadratic_form(qs_env, gamma_V_ref)
+            virial(:, :) = virial + d_kappa*charge_gamma_charge
+         END IF
+      END IF
+
+      CALL cp_fm_release(gamma_V_ref)
+      CALL cp_fm_release(gamma_M_ref)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE exchange_interaction_forces_gamma
+
+! **************************************************************************************************
 !> \brief G = 0 term of the exchange matrix, K += f S P S, for AO matrices without symmetry
 !>        in one layout (f = α s m, m = (a + b) ξ − κ of exchange_interaction_in_ri_basis)
 !> \param matrix_S overlap S
@@ -602,5 +845,218 @@ CONTAINS
       minus_xi = 2.0_dp*omega/SQRT(pi) - sum_l - fourpi/volume*sum_g + pi/(volume*omega**2)
 
    END FUNCTION madelung_constant_3d
+
+! **************************************************************************************************
+!> \brief Strain derivative of −ξ of madelung_constant_3d, d(−ξ)/dε_αβ for a lattice deformed as
+!>        L → (1 + ε) L, G → (1 − εᵀ) G, Ω → (1 + Tr ε) Ω, at the fixed ω of the Ewald form (−ξ
+!>        does not depend on it),
+!>
+!>          d(−ξ)/dε_αβ = −Σ_{L≠0} f'(|L|) L_α L_β/|L|
+!>                        + (4π/Ω) Σ_{G≠0} g(G) [δ_αβ − 2 (1/(4ω²) + 1/G²) G_α G_β] − π/(Ωω²) δ_αβ,
+!>
+!>        f(r) = erfc(ω r)/r, f'(r) = −2ω/√π e^{−ω²r²}/r − erfc(ω r)/r², g(G) = e^{−G²/4ω²}/G²;
+!>        −ξ δ_αβ/3 for a cubic cell.
+!> \param hmat cell matrix, columns are the lattice vectors (bohr)
+!> \return d(−ξ)/dε_αβ (Hartree for unit charges)
+! **************************************************************************************************
+   FUNCTION madelung_constant_3d_strain_derivative(hmat) RESULT(d_minus_xi)
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: hmat
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: d_minus_xi
+
+      REAL(KIND=dp), PARAMETER                           :: arg_max = 8.0_dp
+
+      INTEGER                                            :: alpha, i1, i2, i3
+      INTEGER, DIMENSION(3)                              :: n_g, n_l
+      REAL(KIND=dp)                                      :: df_dr, g2, g_cut, g_term, l_cut, omega, &
+                                                            r, sum_g, volume
+      REAL(KIND=dp), DIMENSION(3)                        :: g_vec, l_vec
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: b_mat, h_inv, sum_gg, sum_ll
+
+      ! the lattice sums of madelung_constant_3d
+      volume = ABS(det_3x3(hmat))
+      h_inv = inv_3x3(hmat)
+      b_mat = twopi*TRANSPOSE(h_inv)
+      omega = SQRT(pi)/volume**(1.0_dp/3.0_dp)
+      l_cut = arg_max/omega
+      g_cut = 2.0_dp*omega*arg_max
+      DO i1 = 1, 3
+         n_l(i1) = CEILING(l_cut*NORM2(b_mat(:, i1))/twopi) + 1
+         n_g(i1) = CEILING(g_cut*NORM2(hmat(:, i1))/twopi) + 1
+      END DO
+
+      ! Σ_{L≠0} f'(|L|) L_α L_β/|L|
+      sum_ll(:, :) = 0.0_dp
+      DO i1 = -n_l(1), n_l(1)
+         DO i2 = -n_l(2), n_l(2)
+            DO i3 = -n_l(3), n_l(3)
+               IF (i1 == 0 .AND. i2 == 0 .AND. i3 == 0) CYCLE
+               l_vec = i1*hmat(:, 1) + i2*hmat(:, 2) + i3*hmat(:, 3)
+               r = NORM2(l_vec)
+               IF (r > l_cut) CYCLE
+               df_dr = -2.0_dp*omega/SQRT(pi)*EXP(-(omega*r)**2)/r - ERFC(omega*r)/r**2
+               DO alpha = 1, 3
+                  sum_ll(:, alpha) = sum_ll(:, alpha) + df_dr*l_vec(:)*l_vec(alpha)/r
+               END DO
+            END DO
+         END DO
+      END DO
+
+      ! Σ_{G≠0} g(G) and Σ_{G≠0} g(G) (1/(4ω²) + 1/G²) G_α G_β
+      sum_g = 0.0_dp
+      sum_gg(:, :) = 0.0_dp
+      DO i1 = -n_g(1), n_g(1)
+         DO i2 = -n_g(2), n_g(2)
+            DO i3 = -n_g(3), n_g(3)
+               IF (i1 == 0 .AND. i2 == 0 .AND. i3 == 0) CYCLE
+               g_vec = i1*b_mat(:, 1) + i2*b_mat(:, 2) + i3*b_mat(:, 3)
+               g2 = SUM(g_vec**2)
+               IF (g2 > g_cut**2) CYCLE
+               g_term = EXP(-g2/(4.0_dp*omega**2))/g2
+               sum_g = sum_g + g_term
+               DO alpha = 1, 3
+                  sum_gg(:, alpha) = sum_gg(:, alpha) + &
+                                     g_term*(0.25_dp/omega**2 + 1.0_dp/g2)*g_vec(:)*g_vec(alpha)
+               END DO
+            END DO
+         END DO
+      END DO
+
+      d_minus_xi(:, :) = -sum_ll - 2.0_dp*fourpi/volume*sum_gg
+      DO alpha = 1, 3
+         d_minus_xi(alpha, alpha) = d_minus_xi(alpha, alpha) + fourpi/volume*sum_g - &
+                                    pi/(volume*omega**2)
+      END DO
+
+   END FUNCTION madelung_constant_3d_strain_derivative
+
+! **************************************************************************************************
+!> \brief Constant κ of the G = 0 term of exchange_interaction_in_ri_basis and the strain
+!>        derivatives of κ and of m = (a + b) ξ − κ. κ ∝ 1/Ω (3D) or 1/A (2D, A the area of the
+!>        periodic lattice vectors with the unit normal n), the operator parameters are constants:
+!>
+!>          dκ/dε_αβ = −κ δ_αβ (3D),   −κ (δ_αβ − n_α n_β) (2D),
+!>          dm/dε_αβ = (a + b) dξ/dε_αβ − dκ/dε_αβ   (dξ/dε of madelung_constant_3d_strain_derivative).
+!>
+!> \param cell the cell
+!> \param potential interaction v(r) = a/r + b erf(ω r)/r or θ(R_c − r)/r
+!> \param kappa κ
+!> \param d_kappa dκ/dε_αβ
+!> \param d_madelung_scale dm/dε_αβ
+! **************************************************************************************************
+   SUBROUTINE g0_term_strain_derivatives(cell, potential, kappa, d_kappa, d_madelung_scale)
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential
+      REAL(KIND=dp), INTENT(OUT)                         :: kappa
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT)        :: d_kappa, d_madelung_scale
+
+      INTEGER                                            :: alpha, n_periodic
+      INTEGER, DIMENSION(2)                              :: dirs
+      REAL(KIND=dp)                                      :: scale_coulomb, scale_long_range, volume
+      REAL(KIND=dp), DIMENSION(3)                        :: normal
+
+      n_periodic = COUNT(cell%perd /= 0)
+      volume = ABS(det_3x3(cell%hmat))
+      kappa = 0.0_dp
+      d_kappa(:, :) = 0.0_dp
+      d_madelung_scale(:, :) = 0.0_dp
+
+      ! v(r) = a/r + b erf(ω r)/r, as exchange_interaction_in_ri_basis
+      scale_coulomb = 1.0_dp
+      scale_long_range = 0.0_dp
+      SELECT CASE (potential%potential_type)
+      CASE (do_potential_short)
+         scale_long_range = -1.0_dp
+      CASE (do_potential_mix_cl)
+         scale_coulomb = potential%scale_coulomb
+         scale_long_range = potential%scale_longrange
+      END SELECT
+
+      ! κ of exchange_interaction_in_ri_basis
+      IF (potential%potential_type == do_potential_truncated) THEN
+         IF (n_periodic == 3) kappa = twopi*potential%cutoff_radius**2/volume
+         IF (n_periodic == 2) kappa = twopi*potential%cutoff_radius/periodic_area_2d(cell)
+      ELSE IF (n_periodic == 0) THEN
+         kappa = 0.0_dp
+      ELSE IF (ABS(scale_coulomb + scale_long_range) <= eps_long_range_weight) THEN
+         IF (n_periodic == 3) kappa = scale_coulomb*pi/(volume*potential%omega**2)
+         IF (n_periodic == 2) THEN
+            kappa = scale_coulomb*2.0_dp*SQRT(pi)/(periodic_area_2d(cell)*potential%omega)
+         END IF
+      ELSE IF (n_periodic == 3) THEN
+         IF (scale_long_range /= 0.0_dp) kappa = -scale_long_range*pi/(volume*potential%omega**2)
+         ! (a + b) dξ/dε, ξ = −madelung_constant_3d
+         d_madelung_scale(:, :) = -(scale_coulomb + scale_long_range)* &
+                                  madelung_constant_3d_strain_derivative(cell%hmat)
+      END IF
+
+      ! dκ/dε = −κ δ_αβ (3D), −κ (δ_αβ − n_α n_β) (2D)
+      IF (n_periodic == 3) THEN
+         DO alpha = 1, 3
+            d_kappa(alpha, alpha) = -kappa
+         END DO
+      ELSE IF (n_periodic == 2) THEN
+         dirs = PACK([1, 2, 3], cell%perd /= 0)
+         normal = vector_product(cell%hmat(:, dirs(1)), cell%hmat(:, dirs(2)))
+         normal = normal/NORM2(normal)
+         DO alpha = 1, 3
+            d_kappa(:, alpha) = kappa*normal(:)*normal(alpha)
+            d_kappa(alpha, alpha) = d_kappa(alpha, alpha) - kappa
+         END DO
+      END IF
+      d_madelung_scale(:, :) = d_madelung_scale - d_kappa
+
+   END SUBROUTINE g0_term_strain_derivatives
+
+! **************************************************************************************************
+!> \brief Strain derivative of the factor m = (a + b) ξ − κ of the G = 0 term m S P S of the
+!>        exchange (exchange_interaction_in_ri_basis): dm/dε_αβ (g0_term_strain_derivatives)
+!> \param qs_env the cell
+!> \param potential interaction (HF%INTERACTION_POTENTIAL)
+!> \return dm/dε_αβ
+! **************************************************************************************************
+   FUNCTION madelung_scale_strain_derivative(qs_env, potential) RESULT(d_madelung_scale)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: d_madelung_scale
+
+      REAL(KIND=dp)                                      :: kappa
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: d_kappa
+      TYPE(cell_type), POINTER                           :: cell
+
+      CALL get_qs_env(qs_env, cell=cell)
+      CALL g0_term_strain_derivatives(cell, potential, kappa, d_kappa, d_madelung_scale)
+
+   END FUNCTION madelung_scale_strain_derivative
+
+! **************************************************************************************************
+!> \brief cᵀ Γ c with the charges c_P = ∫ φ_P(r) dr of the functions of the RI_AUX basis
+!> \param qs_env atoms and the RI_AUX basis
+!> \param gamma Γ, n x n with n the functions of the RI_AUX basis
+!> \return cᵀ Γ c
+! **************************************************************************************************
+   FUNCTION charge_quadratic_form(qs_env, gamma) RESULT(c_gamma_c)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(cp_fm_type), INTENT(IN)                       :: gamma
+      REAL(KIND=dp)                                      :: c_gamma_c
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: charge
+      INTEGER                                            :: i_col, i_row, ncol_local, nrow_local
+      INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
+
+      ALLOCATE (charge(gamma%matrix_struct%nrow_global))
+      CALL charges_of_ri_functions(qs_env, charge)
+      CALL cp_fm_get_info(gamma, nrow_local=nrow_local, ncol_local=ncol_local, &
+                          row_indices=row_indices, col_indices=col_indices)
+      c_gamma_c = 0.0_dp
+      DO i_col = 1, ncol_local
+         DO i_row = 1, nrow_local
+            c_gamma_c = c_gamma_c + REAL(charge(row_indices(i_row)), dp)* &
+                        gamma%local_data(i_row, i_col)*REAL(charge(col_indices(i_col)), dp)
+         END DO
+      END DO
+      CALL gamma%matrix_struct%para_env%sum(c_gamma_c)
+      DEALLOCATE (charge)
+
+   END FUNCTION charge_quadratic_form
 
 END MODULE ri_rs_gamma_exchange

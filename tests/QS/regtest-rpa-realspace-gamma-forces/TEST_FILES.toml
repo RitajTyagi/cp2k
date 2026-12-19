@@ -1,0 +1,82 @@
+# Forces of the RI-RS RPA total energy without k-points (molecules and Γ-point cells). The forces agree with the
+# Richardson extrapolation of the central differences of the energy (RUN_TYPE DEBUG, DX 0.001 and 0.0005, the inputs
+# with EPS_SCF 1e-12) to the accuracy given below.
+# 01-03: H2O molecule; all components to 1e-6 Ha/bohr except the O force normal to the molecular plane (~3e-4), where
+# the analytic and the numerical force differ by 4e-5 (01, 03) and 8e-6 (02) because of the coarse GPW grid: plain PBE
+# on the same grid differs there by 3e-5.
+# 01: explicit RI basis.
+"01_RIRS_RPA_PBE_H2O_molecule_forces.inp"               = [
+  {matcher = "M011", tol = 1e-6, ref = -17.203707663765925},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.3015833008},
+  {matcher = "QS_atom_1_force_z", tol = 1e-5, ref = -6.36260187E-02},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -7.72827868E-03}
+]
+# 02: open shell (UKS), H2O+ doublet; the Z-vector equation couples the spins.
+"02_RIRS_RPA_PBE_H2O_cation_UKS_molecule_forces.inp"    = [
+  {matcher = "M011", tol = 1e-6, ref = -16.750546054646044},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.2507534523},
+  {matcher = "QS_atom_1_force_z", tol = 1e-5, ref = -1.03312339E-01},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -4.10660787E-02}
+]
+# 03: AUTO_RI basis (its eigenpairs kept for the derivative of the metric inverse).
+"03_RIRS_RPA_PBE_H2O_molecule_AUTO_RI_forces.inp"       = [
+  {matcher = "M011", tol = 1e-6, ref = -17.203672923684454},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.3015464878},
+  {matcher = "QS_atom_1_force_z", tol = 1e-5, ref = -6.36207871E-02},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -7.76124013E-03}
+]
+# 04: 3D Γ-point cell (4 H), explicit RI basis, χ neutralised at q = 0; 3e-7 Ha/bohr.
+"04_RIRS_RPA_PBE_H2_crystal_Gamma_forces.inp"           = [
+  {matcher = "M011", tol = 1e-6, ref = -1.891326581565848},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0996447325},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.18922372E-01}
+]
+# 05: 3D Γ-point cell with AUTO_RI; 1e-8 Ha/bohr.
+"05_RIRS_RPA_PBE_H2_crystal_Gamma_AUTO_RI_forces.inp"   = [
+  {matcher = "M011", tol = 1e-6, ref = -1.889212645080016},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0995189782},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.19756020E-01},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -7.35803235E-03}
+]
+# 06, 07: analytic stress tensor (3D Γ-point cell, H2 crystal in a sheared cell). All nine components agree with the
+# central differences of the energy (RUN_TYPE DEBUG, EPS_SCF 1e-12) at diagonal stresses of -2.5E+05 bar: 06 to 0.002 bar
+# (Richardson extrapolation of DX 0.002 and 0.001), 07 to 0.3 bar at DX 0.002 (an energy noise of 1e-9 Ha limits the
+# finite differences with the explicit RI basis); plain PBE in the same cell: 0.01 bar.
+# 06: AUTO_RI basis.
+"06_RIRS_RPA_PBE_H2_crystal_sheared_AUTO_RI_stress.inp" = [
+  {matcher = "M011", tol = 1e-6, ref = -1.888913529224252},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0968618709},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.18188124E-01},
+  {matcher = "M031", tol = 1e-5, ref = -9.55844253883E+04}
+]
+# 07: explicit RI basis.
+"07_RIRS_RPA_PBE_H2_crystal_sheared_stress.inp"         = [
+  {matcher = "M011", tol = 1e-6, ref = -1.891224155207544},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0969874743},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.17409867E-01},
+  {matcher = "M031", tol = 1e-5, ref = -9.82707240831E+04}
+]
+# 08-10: H2 pairs in cells periodic in two (slab) and one (wire) direction: two interactions, the truncated Coulomb
+# operator of E^EXX and the projected wire / slab V(0) of E_c^RPA (its Ewald derivative); 3e-7 Ha/bohr (08), 5e-7 Ha/bohr
+# (09) and 1e-8 Ha/bohr (10).
+# 08: slab, explicit RI basis.
+"08_RIRS_RPA_PBE_H2_slab_Gamma_forces.inp"              = [
+  {matcher = "M011", tol = 1e-6, ref = -1.850837474591896},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0954953442},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 1.42987722E-01},
+  {matcher = "QS_atom_1_force_z", tol = 1e-5, ref = -3.63866773E-03}
+]
+# 09: wire, explicit RI basis.
+"09_RIRS_RPA_PBE_H2_wire_Gamma_forces.inp"              = [
+  {matcher = "M011", tol = 1e-6, ref = -1.882194871709966},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0927099720},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 9.56104844E-02},
+  {matcher = "QS_atom_2_force_y", tol = 1e-5, ref = -5.97671266E-03}
+]
+# 10: wire with AUTO_RI (V(0) of the reference RI functions).
+"10_RIRS_RPA_PBE_H2_wire_Gamma_AUTO_RI_forces.inp"      = [
+  {matcher = "M011", tol = 1e-6, ref = -1.893845688638556},
+  {matcher = "E_RIRS_RPA_correlation", tol = 1e-5, ref = -0.0925712006},
+  {matcher = "FIST_atom_1_force_x", tol = 1e-5, ref = 9.40614895E-02},
+  {matcher = "QS_atom_1_force_z", tol = 1e-5, ref = -2.55945219E-03}
+]

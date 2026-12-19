@@ -66,7 +66,8 @@ MODULE hfx_admm_utils
                                               hfx_ri_update_ks
    USE hfx_ri_kp,                       ONLY: hfx_ri_update_forces_kp,&
                                               hfx_ri_update_ks_kp
-   USE hfx_ri_rs_gamma,                 ONLY: hfx_ri_rs_gamma_update_ks
+   USE hfx_ri_rs_gamma,                 ONLY: hfx_ri_rs_gamma_forces_stress,&
+                                              hfx_ri_rs_gamma_update_ks
    USE hfx_ri_rs_kp,                    ONLY: hfx_ri_rs_kp_forces_stress,&
                                               hfx_ri_rs_kp_update_ks
    USE hfx_types,                       ONLY: hfx_type
@@ -1286,10 +1287,7 @@ CONTAINS
 
          ELSE IF (x_data(irep, 1)%do_hfx_ri_rs_gamma) THEN
 
-            ! RI-RS HFX of a molecule or at the Γ-point: exchange matrix and energy only
-            IF (calculate_forces) THEN
-               CPABORT("Forces and stress of DFT%XC%HF%RI_RS without k-points are not implemented")
-            END IF
+            ! RI-RS HFX of a molecule or at the Γ-point
             IF (qs_env%run_rtp) CPABORT("DFT%XC%HF%RI_RS is not implemented for RTP/EMD")
             IF (do_adiabatic_rescaling) THEN
                CPABORT("DFT%XC%HF%RI_RS is not implemented with DFT%XC%ADIABATIC_RESCALING")
@@ -1333,6 +1331,12 @@ CONTAINS
                                          rho_ao=rho_ao_orb, mos=mo_array, &
                                          rho_ao_resp=rho_ao_resp, &
                                          use_virial=use_virial)
+
+            ELSE IF (x_data(irep, 1)%do_hfx_ri_rs_gamma) THEN
+
+               CALL hfx_ri_rs_gamma_forces_stress(qs_env, x_data(irep, 1)%ri_rs_hfx_gamma, rho_ao_orb, &
+                                                  x_data(irep, 1)%general_parameter%fraction, &
+                                                  x_data(irep, 1)%potential_parameter, use_virial)
 
             ELSE
 

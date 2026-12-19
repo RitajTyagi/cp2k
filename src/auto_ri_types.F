@@ -60,6 +60,11 @@ MODULE auto_ri_types
       ! Two-center matrices M_pq and V_pq of optimized RI basis set
       TYPE(cp_fm_type)                :: V_pq = cp_fm_type()
       TYPE(cp_fm_type)                :: M_pq_inv = cp_fm_type()
+      ! Molecule, forces: the generalized eigenpairs M_pq X = M_AA X diag(λ) of M_pq_inv =
+      ! X diag(λ/(λ² + µ²)) Xᵀ are kept (keep_metric_eigenpairs, set by the caller)
+      LOGICAL                         :: keep_metric_eigenpairs = .FALSE.
+      TYPE(cp_fm_type)                :: M_pq_eigenvectors = cp_fm_type()
+      REAL(KIND=dp), ALLOCATABLE      :: M_pq_eigenvalues(:)
       LOGICAL                         :: ready = .FALSE.
       INTEGER, ALLOCATABLE            :: sizes_opt_RI(:)
       INTEGER, ALLOCATABLE            :: sizes_ref_RI(:)
@@ -89,6 +94,8 @@ CONTAINS
       IF (ALLOCATED(auto_ri%U_Pp_atom_offset)) DEALLOCATE (auto_ri%U_Pp_atom_offset)
       CALL cp_fm_release(auto_ri%V_pq)
       CALL cp_fm_release(auto_ri%M_pq_inv)
+      CALL cp_fm_release(auto_ri%M_pq_eigenvectors)
+      IF (ALLOCATED(auto_ri%M_pq_eigenvalues)) DEALLOCATE (auto_ri%M_pq_eigenvalues)
       auto_ri%ready = .FALSE.
 
       CALL timestop(handle)

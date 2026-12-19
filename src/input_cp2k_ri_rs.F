@@ -304,9 +304,9 @@ CONTAINS
                           "With DFT%KPOINTS it is implemented for PERIODIC XYZ and "// &
                           "POTENTIAL_TYPE COULOMB, SHORTRANGE or MIX_CL and requires AUTO_RI "// &
                           "and at least 2 k-points along each direction. Without DFT%KPOINTS "// &
-                          "it computes the exchange matrix and energy of the SCF of a "// &
-                          "molecule or at the Gamma point of a periodic cell (no forces and "// &
-                          "stress) with the RI basis BASIS_SET RI_AUX or AUTO_RI, for POTENTIAL_TYPE "// &
+                          "it computes the exchange matrix, energy, forces and stress of the SCF "// &
+                          "of a molecule or at the Gamma point of a periodic cell (no response terms) "// &
+                          "with the RI basis BASIS_SET RI_AUX or AUTO_RI, for POTENTIAL_TYPE "// &
                           "COULOMB, SHORTRANGE, MIX_CL and TRUNCATED; in 1D and 2D cells only "// &
                           "an interaction without long-range Coulomb tail (TRUNCATED, "// &
                           "SHORTRANGE) is implemented.", &
@@ -519,11 +519,13 @@ CONTAINS
                           "electronic temperature of the smearing is computed with the Fermi-Dirac "// &
                           "occupations of all bands. Without DFT%KPOINTS, molecules and periodic "// &
                           "cells (PERIODIC X to XYZ) are computed at the Gamma point with integer "// &
-                          "occupations (energies only): $E^\text{EXX}$ uses the Coulomb operator "// &
+                          "occupations: $E^\text{EXX}$ uses the Coulomb operator "// &
                           "(3D: Ewald sum with the Madelung term) or, in 1D and 2D, the truncated "// &
                           "Coulomb operator with half the shortest lattice vector as radius; "// &
                           "$E_\text{c}^\text{RPA}$ uses $W(q=0)$ without a correction of the "// &
-                          "$q \to 0$ head, as the k-point code. Forces and stress need DFT%KPOINTS.", &
+                          "$q \to 0$ head, as the k-point code. Forces are implemented with and "// &
+                          "without DFT%KPOINTS, the stress tensor with DFT%KPOINTS and, without "// &
+                          "DFT%KPOINTS, for 3D cells.", &
                           citations=[Duchemin2019, Duchemin2021, Kaltak2020, Tyagi2026b], &
                           n_keywords=8, n_subsections=1, repeats=.FALSE.)
 

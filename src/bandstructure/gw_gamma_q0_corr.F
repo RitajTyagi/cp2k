@@ -44,8 +44,8 @@ MODULE gw_gamma_q0_corr
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
    USE cp_fm_types,                     ONLY: &
-        cp_fm_create, cp_fm_get_diag, cp_fm_get_info, cp_fm_maxabsval, cp_fm_release, &
-        cp_fm_set_all, cp_fm_to_fm, cp_fm_to_fm_submat, cp_fm_type
+        cp_fm_create, cp_fm_get_diag, cp_fm_get_info, cp_fm_get_submatrix, cp_fm_maxabsval, &
+        cp_fm_release, cp_fm_set_all, cp_fm_to_fm, cp_fm_to_fm_submat, cp_fm_type
    USE gw_gamma_q0_corr_types,          ONLY: q0_corr_bulk,&
                                               q0_corr_slab,&
                                               q0_corr_type,&
@@ -58,14 +58,17 @@ MODULE gw_gamma_q0_corr
                                               tensor_Gamma_static_cohsex
    USE kinds,                           ONLY: dp
    USE kpoint_coulomb_2c,               ONLY: add_ewald_reciprocal,&
-                                              build_2c_coulomb_matrix_kp
+                                              build_2c_coulomb_matrix_kp,&
+                                              ewald_reciprocal_forces_low_dim,&
+                                              lattice_sum_gamma_forces
    USE kpoint_types,                    ONLY: kpoint_create,&
                                               kpoint_release,&
                                               kpoint_type
    USE machine,                         ONLY: m_walltime
    USE mathconstants,                   ONLY: pi,&
                                               twopi
-   USE message_passing,                 ONLY: mp_comm_type
+   USE message_passing,                 ONLY: mp_comm_type,&
+                                              mp_para_env_type
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE particle_types,                  ONLY: particle_type
    USE post_scf_bandstructure_types,    ONLY: post_scf_bandstructure_type
@@ -110,6 +113,7 @@ MODULE gw_gamma_q0_corr
    PUBLIC :: q0_corr_init, &
              q0_corr_commutator_matrices, &
              q0_corr_coulomb_at_zero, &
+             q0_corr_coulomb_at_zero_forces, &
              q0_corr_build_coulomb_maps, &
              q0_corr_add_folded_to_W, &
              q0_corr_tail_operator, &
@@ -451,6 +455,10 @@ CONTAINS
                                       particle_set=particle_set, qs_kind_set=qs_kind_set, &
                                       atomic_kind_set=atomic_kind_set, size_lattice_sum=size_box, &
                                       operator_type=operator_verfc, ikp_start=1, ikp_end=1, omega=ewald_omega)
+      ! kept for the derivative of V(0) (q0_corr_coulomb_at_zero_forces)
+      qc%V_zero_omega = ewald_omega
+      qc%V_zero_size_box = size_box
+      qc%V_zero_nkp_grid(:) = kpoints_zero%nkp_grid
 
       ! Re V(0) is kept in qc%fm_V_zero, which the regular W path reuses.
       CALL cp_fm_create(qc%fm_V_zero, bs_env%fm_struct_RI_RI)
@@ -490,6 +498,74 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE q0_corr_coulomb_at_zero
+
+! **************************************************************************************************
+!> \brief Adds the derivative with respect to the atomic positions R_A of Tr[Γ V(0)] for the V(0)
+!>        of q0_corr_coulomb_at_zero in a wire or a slab, with its Ewald parameter ω, image box and
+!>        reciprocal quadrature:
+!>
+!>          dE/dR_A = Σ_PQ Γ_PQ Σ_{L∈box} d(P0|erfc(ω r)/r|QL)/dR_A + d Tr[Γ V_rec]/dR_A
+!>
+!>        (lattice_sum_gamma_forces, ewald_reciprocal_forces_low_dim). With AUTO_RI, V(0) is built
+!>        for the reference functions φ_P of RI_AUX and Γ is that of those functions, Γ_ref = U Γ Uᵀ.
+!> \param qs_env QS environment, for cell, particles, the RI_AUX basis and the ranks
+!> \param bs_env band-structure environment (ω, image box and k mesh of V(0))
+!> \param gamma Γ (symmetric), n x n with n the functions of the RI_AUX basis
+!> \param dE_dR dE/dR_A, indexed (Cartesian direction, atom); the term is added, complete on
+!>        every rank on return
+! **************************************************************************************************
+   SUBROUTINE q0_corr_coulomb_at_zero_forces(qs_env, bs_env, gamma, dE_dR)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      TYPE(cp_fm_type), INTENT(IN)                       :: gamma
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: dE_dR
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'q0_corr_coulomb_at_zero_forces'
+
+      INTEGER                                            :: handle, n
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dE_dR_local, gamma_full
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(kpoint_type), POINTER                         :: kpoints_zero
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(q0_corr_type), POINTER                        :: qc
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env=qs_env, cell=cell, para_env=para_env)
+      qc => bs_env%q0_corr
+      CPASSERT(COUNT(cell%perd /= 0) < 3)
+      CPASSERT(qc%V_zero_omega > 0.0_dp)
+
+      ! Γ replicated on every rank
+      CALL cp_fm_get_info(gamma, nrow_global=n)
+      ALLOCATE (gamma_full(n, n))
+      CALL cp_fm_get_submatrix(gamma, gamma_full)
+
+      ! the one-point mesh at q = 0 of the lattice sum of V(0)
+      NULLIFY (kpoints_zero)
+      CALL kpoint_create(kpoints_zero)
+      ALLOCATE (kpoints_zero%xkp(3, 1))
+      kpoints_zero%xkp(:, 1) = 0.0_dp
+      kpoints_zero%nkp = 1
+      kpoints_zero%kp_scheme = "GENERAL"
+      kpoints_zero%nkp_grid = qc%V_zero_nkp_grid
+
+      ALLOCATE (dE_dR_local(3, SIZE(dE_dR, 2)))
+      dE_dR_local(:, :) = 0.0_dp
+      ! Σ_{L∈box} (P0|erfc(ω r)/r|QL)
+      CALL lattice_sum_gamma_forces(gamma_full, qs_env, kpoints_zero, "RI_AUX", qc%V_zero_size_box, &
+                                    operator_verfc, qc%V_zero_omega, dE_dR_local)
+      ! reciprocal sum of the wire / slab
+      CALL ewald_reciprocal_forces_low_dim(gamma_full, qs_env, "RI_AUX", qc%V_zero_omega, dE_dR_local)
+      CALL para_env%sum(dE_dR_local)
+      dE_dR(:, :) = dE_dR + dE_dR_local
+
+      DEALLOCATE (dE_dR_local, gamma_full, kpoints_zero%xkp)
+      CALL kpoint_release(kpoints_zero)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE q0_corr_coulomb_at_zero_forces
 
 ! **************************************************************************************************
 !> \brief Decide whether the Γ-point correction runs and set wire, slab or bulk, the 3D sphere-tail

@@ -54,6 +54,11 @@ MODULE rpa_ri_rs_gamma
                                               exchange_interaction_in_ri_basis,&
                                               exchange_matrix_gamma,&
                                               ri_2c_matrix_gamma
+   USE rpa_ri_rs_gamma_forces,          ONLY: add_rpa_ri_rs_gamma_forces,&
+                                              rpa_gamma_derivatives_add_frequency,&
+                                              rpa_gamma_derivatives_init,&
+                                              rpa_gamma_derivatives_release,&
+                                              rpa_gamma_derivatives_type
    USE scf_control_types,               ONLY: scf_control_type
 #include "../base/base_uses.f90"
 
@@ -82,18 +87,21 @@ CONTAINS
 !>        term. No q → 0 head of ε, as the k-point code. Integer occupations only.
 !> \param qs_env Quickstep environment containing the converged SCF state.
 !> \param bs_env band-structure environment of RI_RS_RPA (MOs, RI basis, M⁺, minimax grid)
+!> \param calc_forces add the forces of E^EXX + E_c^RPA − E^xc to qs_env (rpa_ri_rs_gamma_forces)
 !> \param e_exx exact-exchange energy of the cell
 !> \param e_c_rpa RPA correlation energy of the cell
 ! **************************************************************************************************
-   SUBROUTINE rpa_calc_ri_rs_gamma(qs_env, bs_env, e_exx, e_c_rpa)
+   SUBROUTINE rpa_calc_ri_rs_gamma(qs_env, bs_env, calc_forces, e_exx, e_c_rpa)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      LOGICAL, INTENT(IN)                                :: calc_forces
       REAL(KIND=dp), INTENT(OUT)                         :: e_exx, e_c_rpa
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'rpa_calc_ri_rs_gamma'
 
       INTEGER                                            :: handle
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(rpa_gamma_derivatives_type)                   :: derivs
       TYPE(scf_control_type), POINTER                    :: scf_control
 
       CALL timeset(routineN, handle)
@@ -131,7 +139,14 @@ CONTAINS
       ! in-plane Ewald forms with their finite G = 0 part), in bs_env%q0_corr%fm_V_zero
       IF (bs_env%do_periodic) CALL q0_corr_coulomb_at_zero(qs_env, bs_env)
 
-      CALL rpa_correlation_energy_gamma(qs_env, bs_env, e_c_rpa)
+      IF (calc_forces) THEN
+         ! E_c^RPA with its derivatives, then the forces of E^EXX + E_c^RPA − E^xc
+         CALL rpa_correlation_energy_gamma(qs_env, bs_env, e_c_rpa, derivs)
+         CALL add_rpa_ri_rs_gamma_forces(qs_env, bs_env, derivs)
+         CALL rpa_gamma_derivatives_release(derivs)
+      ELSE
+         CALL rpa_correlation_energy_gamma(qs_env, bs_env, e_c_rpa)
+      END IF
 
       IF (bs_env%do_periodic) THEN
          CALL cp_fm_release(bs_env%q0_corr%fm_V_zero)
@@ -272,11 +287,15 @@ CONTAINS
 !> \param qs_env QS environment
 !> \param bs_env band-structure environment; χ_PQ(iτ) in mat_chi_Gamma_tau, V(0) in q0_corr%fm_V_zero
 !> \param e_c_rpa E_c^RPA
+!> \param derivs derivatives of E_c^RPA for the forces (rpa_gamma_derivatives_add_frequency),
+!>        initialized here (optional)
 ! **************************************************************************************************
-   SUBROUTINE rpa_correlation_energy_gamma(qs_env, bs_env, e_c_rpa)
+   SUBROUTINE rpa_correlation_energy_gamma(qs_env, bs_env, e_c_rpa, derivs)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
       REAL(KIND=dp), INTENT(OUT)                         :: e_c_rpa
+      TYPE(rpa_gamma_derivatives_type), INTENT(INOUT), &
+         OPTIONAL                                        :: derivs
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'rpa_correlation_energy_gamma'
 
@@ -284,7 +303,7 @@ CONTAINS
                                                             n_t, ncol_local, nrow_local, u
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
       REAL(KIND=dp)                                      :: L0, rpa_integrand, t1
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: e, v0, X, X0
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: c_hat, e, Minv_X0, v0, X, X0
       TYPE(cp_fm_type)                                   :: fm_A, fm_chi, fm_eps, fm_M, fm_work
 
       CALL timeset(routineN, handle)
@@ -297,12 +316,14 @@ CONTAINS
       IF (bs_env%do_periodic) THEN
          CALL cp_fm_create(fm_A, bs_env%fm_struct_RI_RI)
          ! A = M⁺ Bᵀ, Bᵀ B = V(0) (3D) or Π V(0) Π (1D, 2D); e = M ĉ, v0 = M⁺ ĉ
-         CALL coulomb_factor_and_charge_vectors_periodic(qs_env, bs_env, fm_A, fm_M, e, v0)
-         ALLOCATE (X0(n_RI, 1), X(n_RI, 1))
+         CALL coulomb_factor_and_charge_vectors_periodic(qs_env, bs_env, fm_A, fm_M, e, v0, c_hat)
+         ALLOCATE (X0(n_RI, 1), X(n_RI, 1), Minv_X0(n_RI, 1))
+         IF (PRESENT(derivs)) CALL rpa_gamma_derivatives_init(bs_env, fm_A, derivs, c_hat)
       ELSE
          ! A = M⁻¹ Bᵀ, Bᵀ B = (P|1/r|Q)
          CALL compute_coulomb_factors(bs_env, qs_env, fm_work, fm_A)
          CALL cp_fm_release(fm_work)
+         IF (PRESENT(derivs)) CALL rpa_gamma_derivatives_init(bs_env, fm_A, derivs)
       END IF
 
       CALL cp_fm_create(fm_chi, bs_env%fm_struct_RI_RI)
@@ -323,9 +344,8 @@ CONTAINS
             ! X0 = χ v0, L0 = v0ᵀ X0, X = M (M⁺ X0)
             CALL q0_corr_fm_times_rep('N', fm_chi, v0, X0)
             L0 = SUM(v0(:, 1)*X0(:, 1))
-            CALL q0_corr_fm_times_rep('N', bs_env%fm_Minv_Gamma, X0, X)
-            X0(:, :) = X(:, :)
-            CALL q0_corr_fm_times_rep('N', fm_M, X0, X)
+            CALL q0_corr_fm_times_rep('N', bs_env%fm_Minv_Gamma, X0, Minv_X0)
+            CALL q0_corr_fm_times_rep('N', fm_M, Minv_X0, X)
             ! χ' = χ + L0 e eᵀ − e Xᵀ − X eᵀ
             DO i_col = 1, ncol_local
                DO i_row = 1, nrow_local
@@ -349,6 +369,16 @@ CONTAINS
          e_c_rpa = e_c_rpa + bs_env%time_frequency_grid%frequency_weights(j_w)*rpa_integrand/ &
                    (8.0_dp*pi)
 
+         ! forces: ∂e_j/∂χ(τ_t), ∂e_j/∂K (and ∂e_j/∂M, ∂e_j/∂M⁺ of the charge neutralisation)
+         IF (PRESENT(derivs)) THEN
+            IF (bs_env%do_periodic) THEN
+               CALL rpa_gamma_derivatives_add_frequency(bs_env, derivs, j_w, fm_chi, fm_A, fm_eps, &
+                                                        fm_M, e, v0, X0, Minv_X0, X, L0)
+            ELSE
+               CALL rpa_gamma_derivatives_add_frequency(bs_env, derivs, j_w, fm_chi, fm_A, fm_eps)
+            END IF
+         END IF
+
       END DO
 
       CALL cp_fm_release(fm_A)
@@ -357,7 +387,7 @@ CONTAINS
       CALL cp_fm_release(fm_work)
       IF (bs_env%do_periodic) THEN
          CALL cp_fm_release(fm_M)
-         DEALLOCATE (e, v0, X0, X)
+         DEALLOCATE (e, v0, X0, X, Minv_X0, c_hat)
       END IF
 
       IF (u > 0) THEN
@@ -383,14 +413,15 @@ CONTAINS
 !> \param fm_M M, created here
 !> \param e e = M ĉ, replicated (n_RI, 1)
 !> \param v0 v0 = M⁺ ĉ, replicated (n_RI, 1)
+!> \param c_hat ĉ, replicated (n_RI, 1)
 ! **************************************************************************************************
-   SUBROUTINE coulomb_factor_and_charge_vectors_periodic(qs_env, bs_env, fm_A, fm_M, e, v0)
+   SUBROUTINE coulomb_factor_and_charge_vectors_periodic(qs_env, bs_env, fm_A, fm_M, e, v0, c_hat)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
       TYPE(cp_fm_type), INTENT(IN)                       :: fm_A
       TYPE(cp_fm_type), INTENT(OUT)                      :: fm_M
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
-         INTENT(OUT)                                     :: e, v0
+         INTENT(OUT)                                     :: e, v0, c_hat
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'coulomb_factor_and_charge_vectors_periodic'
 
@@ -400,7 +431,7 @@ CONTAINS
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
       LOGICAL                                            :: project
       REAL(KIND=dp)                                      :: c_V_c
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: c_hat, V_c
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: V_c
       TYPE(cp_fm_type)                                   :: fm_B, fm_V
       TYPE(cp_fm_type), ALLOCATABLE, DIMENSION(:, :)     :: fm_metric
 
@@ -463,7 +494,6 @@ CONTAINS
                          0.0_dp, fm_A)
       CALL cp_fm_release(fm_B)
       CALL cp_fm_release(fm_V)
-      DEALLOCATE (c_hat)
 
       CALL timestop(handle)
 
